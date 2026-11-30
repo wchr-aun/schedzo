@@ -310,8 +310,11 @@ def _update_scheduled_transfer_locked(
                     )
                 setup.month_end_offset = month_end_offset
                 setup.scheduled_date = scheduled_at.date()
-                setup.hour = scheduled_at.hour
-                setup.minute = scheduled_at.minute
+                if command.scheduled_for is not None:
+                    # A pending time shifted by the spring clock change must not
+                    # replace the schedule's requested local time.
+                    setup.hour = scheduled_at.hour
+                    setup.minute = scheduled_at.minute
                 # Replace the occurrence so an already-fired job for the old
                 # occurrence finds it cancelled instead of running early.
                 for transfer in pending:
