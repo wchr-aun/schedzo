@@ -132,6 +132,11 @@ class ScheduledTransferSetup(Base):
             "minute BETWEEN 0 AND 59", name="ck_scheduled_transfer_setups_minute"
         ),
         CheckConstraint("amount > 0", name="ck_scheduled_transfer_setups_amount"),
+        CheckConstraint(
+            "month_end_offset IS NULL OR "
+            "(interval = 'monthly' AND month_end_offset BETWEEN 0 AND 3)",
+            name="ck_scheduled_transfer_setups_month_end_offset",
+        ),
     )
 
     setup_id: Mapped[str] = mapped_column(
@@ -144,6 +149,7 @@ class ScheduledTransferSetup(Base):
     hour: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     minute: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     interval: Mapped[str] = mapped_column(String(16), nullable=False)
+    month_end_offset: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     transfer_type: Mapped[str] = mapped_column("type", String(16), nullable=False)
     amount: Mapped[int] = mapped_column(BigInteger, nullable=False)
     pot_id: Mapped[str] = mapped_column(String(255), nullable=False)

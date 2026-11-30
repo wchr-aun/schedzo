@@ -86,6 +86,7 @@ def test_schedule_transfer_endpoint_persists_authenticated_users_task(client, se
     assert body["amount"] == 1250
     assert body["setup_status"] == "active"
     assert body["executed_at"] is None
+    assert body["month_end_offset"] is None
 
     with client.app.state.resources.session_factory() as session:
         setup = session.get(ScheduledTransferSetup, body["setup_id"])
@@ -98,6 +99,7 @@ def test_schedule_transfer_endpoint_persists_authenticated_users_task(client, se
         assert setup.hour == scheduled_at.hour
         assert setup.minute == scheduled_at.minute
         assert setup.interval == "monthly"
+        assert setup.month_end_offset is None
         assert setup.transfer_type == "deposit"
         assert setup.amount == 1250
         assert setup.pot_id == "pot_123"
@@ -343,6 +345,7 @@ def test_get_scheduled_transfers_lists_default_statuses_for_authenticated_user(
                 "setup_status": "active",
                 "status": "pending",
                 "executed_at": None,
+                "month_end_offset": None,
             },
             {
                 "setup_id": "own-active-later",
@@ -355,6 +358,7 @@ def test_get_scheduled_transfers_lists_default_statuses_for_authenticated_user(
                 "setup_status": "active",
                 "status": "failed",
                 "executed_at": _uk_json(now),
+                "month_end_offset": None,
             },
         ],
         "total": 2,
@@ -716,6 +720,98 @@ def test_three_executions_leave_three_completed_and_one_pending(client, settings
         assert len(transfers) == 4
         assert [item.status for item in transfers].count("completed") == 3
         assert [item.status for item in transfers].count("pending") == 1
+
+
+def test_month_end_schedule_repeats_on_second_last_day_of_shorter_month(
+    client, settings
+):
+    _save_credential(client)
+
+    response = client.post(
+        "/schedule-transfer",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={
+            "datetime": "2030-01-30T09:15:00Z",
+            "interval": "monthly",
+            "month_end_offset": 1,
+            "type": "deposit",
+            "amount": 100,
+            "pot_id": "pot_123",
+            "account_id": "acc_123",
+        },
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["month_end_offset"] == 1
+    with client.app.state.resources.session_factory() as session:
+        setup = session.get(ScheduledTransferSetup, body["setup_id"])
+        assert setup is not None
+        assert setup.month_end_offset == 1
+
+    with respx.mock(assert_all_called=True) as monzo_mock:
+        monzo_mock.put("https://api.monzo.com/pots/pot_123/deposit").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        monzo_mock.post("https://api.monzo.com/feed").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        execute_scheduled_transfer(
+            body["transfer_id"],
+            client.app.state.resources.transfer_jobs,
+            client.app.state.resources.session_factory,
+            settings,
+        )
+
+    listed = client.get(
+        "/scheduled-transfers?status=pending",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+    ).json()["items"]
+    assert len(listed) == 1
+    assert listed[0]["month_end_offset"] == 1
+    assert datetime.fromisoformat(listed[0]["scheduled_for"]) == datetime(
+        2030, 2, 27, 9, 15, tzinfo=UK_TIMEZONE
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "detail"),
+    [
+        ({"interval": "weekly"}, "month_end_offset requires a monthly interval"),
+        (
+            {"datetime": "2030-01-29T09:15:00Z"},
+            "datetime must fall on the day selected by month_end_offset",
+        ),
+        ({"month_end_offset": 4}, "less_than_equal"),
+        ({"month_end_offset": "1"}, "int_type"),
+    ],
+)
+def test_schedule_transfer_rejects_invalid_month_end_offset(
+    client, settings, changes, detail
+):
+    _save_credential(client)
+    body = {
+        "datetime": "2030-01-30T09:15:00Z",
+        "interval": "monthly",
+        "month_end_offset": 1,
+        "type": "deposit",
+        "amount": 100,
+        "pot_id": "pot_123",
+        "account_id": "acc_123",
+    } | changes
+
+    response = client.post(
+        "/schedule-transfer",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json=body,
+    )
+
+    assert response.status_code == 422
+    errors = response.json()["detail"]
+    if isinstance(errors, str):
+        assert errors == detail
+    else:
+        assert [error["type"] for error in errors] == [detail]
 
 
 @pytest.mark.parametrize(

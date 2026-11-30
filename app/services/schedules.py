@@ -105,6 +105,7 @@ def _transfer_details(
             if transfer.executed_at is not None
             else None
         ),
+        month_end_offset=setup.month_end_offset,
     )
 
 
@@ -153,6 +154,7 @@ def _schedule_transfer_unlocked(
         hour=scheduled_at.hour,
         minute=scheduled_at.minute,
         interval=command.interval.value,
+        month_end_offset=command.month_end_offset,
         transfer_type=command.transfer_type.value,
         amount=command.amount,
         pot_id=command.pot_id,
@@ -186,11 +188,13 @@ def _schedule_transfer_unlocked(
         raise
 
     logger.info(
-        "scheduled_transfer_created setup_id=%s transfer_id=%s transfer_type=%s interval=%s",
+        "scheduled_transfer_created setup_id=%s transfer_id=%s transfer_type=%s "
+        "interval=%s month_end_offset=%s",
         result.setup_id,
         result.transfer_id,
         result.transfer_type.value,
         result.interval.value,
+        result.month_end_offset,
     )
     return result
 

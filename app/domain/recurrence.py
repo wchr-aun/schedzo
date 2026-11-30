@@ -14,6 +14,7 @@ class Recurrence:
     hour: int
     minute: int
     interval: TransferInterval
+    month_end_offset: int | None = None
 
 
 def next_occurrence(setup: Recurrence, previous_scheduled_for: datetime) -> datetime:
@@ -23,7 +24,9 @@ def next_occurrence(setup: Recurrence, previous_scheduled_for: datetime) -> date
     elif setup.interval == TransferInterval.WEEKLY.value:
         next_date = previous.date() + timedelta(weeks=1)
     else:
-        next_date = _next_month(previous.date(), setup.scheduled_date.day)
+        next_date = _next_month(
+            previous.date(), setup.scheduled_date.day, setup.month_end_offset
+        )
 
     local = datetime.combine(
         next_date,
@@ -33,9 +36,13 @@ def next_occurrence(setup: Recurrence, previous_scheduled_for: datetime) -> date
     return local.astimezone(timezone.utc)
 
 
-def _next_month(previous: date, requested_day: int) -> date:
+def _next_month(
+    previous: date, requested_day: int, month_end_offset: int | None
+) -> date:
     month_index = previous.year * 12 + previous.month
     year, zero_based_month = divmod(month_index, 12)
     month = zero_based_month + 1
-    day = min(requested_day, calendar.monthrange(year, month)[1])
-    return date(year, month, day)
+    last_day = calendar.monthrange(year, month)[1]
+    if month_end_offset is not None:
+        return date(year, month, last_day - month_end_offset)
+    return date(year, month, min(requested_day, last_day))
