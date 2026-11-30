@@ -26,7 +26,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from sqlalchemy import create_engine
-from sqlalchemy.pool import StaticPool
 
 from app.db.models import Base
 from app.dependencies import authenticated_session
@@ -39,7 +38,7 @@ from app.telemetry.spans import SanitizingSpanProcessor
 
 
 @pytest.fixture
-def telemetry_app(settings):
+def telemetry_app(settings, tmp_path):
     spans = InMemorySpanExporter()
     logs = InMemoryLogRecordExporter()
     reader = InMemoryMetricReader()
@@ -68,8 +67,11 @@ def telemetry_app(settings):
         otel_endpoint="https://otlp.example.test/otlp",
         otel_headers="Authorization=Basic%20private",
     )
+    # A file database gives each request thread its own connection; one shared
+    # in-memory connection crashes or fails when requests overlap.
     engine = create_engine(
-        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+        f"sqlite:///{tmp_path / 'telemetry.db'}",
+        connect_args={"check_same_thread": False},
     )
     Base.metadata.create_all(engine)
     application = create_app(
