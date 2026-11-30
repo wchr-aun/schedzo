@@ -160,7 +160,8 @@ class ScheduledTransfer(Base):
     __tablename__ = "scheduled_transfers"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'running', 'completed', 'failed', 'cancelled')",
+            "status IN ('pending', 'running', 'completed', 'failed', 'cancelled', "
+            "'skipped')",
             name="ck_scheduled_transfers_status",
         ),
     )

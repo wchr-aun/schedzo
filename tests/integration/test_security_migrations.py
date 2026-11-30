@@ -2,6 +2,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
+import pytest
 from alembic import command
 from alembic.config import Config
 
@@ -157,3 +158,37 @@ def test_first_login_and_schedule_work_with_hardened_foreign_keys(tmp_path, sett
         )
         assert client.post("/disconnect", headers=headers).status_code == 204
     engine.dispose()
+
+
+def test_skipped_status_migration_allows_skipped_and_downgrades_to_cancelled(
+    tmp_path, monkeypatch, settings
+):
+    path = tmp_path / "skipped.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{path}")
+    monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", settings.token_encryption_key)
+    monkeypatch.setattr("app.config.ENV_FILE", tmp_path / "missing.env")
+    config = Config("alembic.ini")
+    command.upgrade(config, "0018_skipped_transfer_status")
+    now = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO monzo_credentials (user_id, access_token_ciphertext, token_type, expires_at, updated_at, session_version) VALUES (?, ?, ?, ?, ?, ?)",
+            ("user", "ciphertext", "Bearer", now, now, 0),
+        )
+        db.execute(
+            "INSERT INTO scheduled_transfer_setups (setup_id, user_id, date, hour, minute, interval, type, amount, pot_id, account_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("setup", "user", "2030-01-30", 9, 15, "weekly", "deposit", 100, "pot", "account", "active", now),
+        )
+        db.execute(
+            "INSERT INTO scheduled_transfers (transfer_id, setup_id, scheduled_for, created_at, status) VALUES (?, ?, ?, ?, ?)",
+            ("transfer", "setup", now, now, "skipped"),
+        )
+
+    command.downgrade(config, "0017_connection_status")
+
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT status FROM scheduled_transfers").fetchone() == (
+            "cancelled",
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE scheduled_transfers SET status = 'skipped'")

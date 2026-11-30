@@ -359,3 +359,165 @@ def test_finalization_failure_rolls_back_next_occurrence_and_job(
     else:
         scheduler.remove.assert_not_called()
     engine.dispose()
+
+
+def _skip_fixture(tmp_path, name, session_class=None):
+    from sqlalchemy.orm import Session
+
+    engine = create_engine(f"sqlite:///{tmp_path / name}")
+    Base.metadata.create_all(engine)
+    normal_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with normal_factory() as session:
+        setup = _monthly_setup(31)
+        session.add(setup)
+        session.flush()
+        session.add(
+            ScheduledTransfer(
+                transfer_id="pending-transfer",
+                setup_id=setup.setup_id,
+                scheduled_for=datetime(2030, 1, 31, 9, 15, tzinfo=timezone.utc),
+                status="pending",
+            )
+        )
+        session.commit()
+    factory = sessionmaker(
+        bind=engine, expire_on_commit=False, class_=session_class or Session
+    )
+    return engine, normal_factory, factory
+
+
+def test_skip_marks_pending_skipped_and_schedules_following_occurrence(tmp_path):
+    from app.services.schedules import skip_pending_transfer
+
+    engine, factory, _ = _skip_fixture(tmp_path, "skip.db")
+    scheduler = Mock()
+
+    result = skip_pending_transfer(
+        scheduler,
+        factory,
+        "user",
+        "setup",
+        now=datetime(2030, 1, 1, tzinfo=timezone.utc),
+    )
+
+    assert result.status == "pending"
+    assert result.scheduled_for == datetime(2030, 2, 28, 9, 15, tzinfo=UK_TIMEZONE)
+    scheduler.schedule.assert_called_once_with(
+        result.transfer_id,
+        datetime(2030, 2, 28, 9, 15, tzinfo=timezone.utc),
+        replace_existing=False,
+    )
+    scheduler.remove.assert_called_once_with("pending-transfer")
+    with factory() as session:
+        assert session.get(ScheduledTransfer, "pending-transfer").status == "skipped"
+        assert session.get(ScheduledTransfer, result.transfer_id).status == "pending"
+    engine.dispose()
+
+
+def test_skip_of_overdue_occurrence_schedules_the_next_future_one(tmp_path):
+    from app.services.schedules import skip_pending_transfer
+
+    engine, factory, _ = _skip_fixture(tmp_path, "skip-overdue.db")
+
+    result = skip_pending_transfer(
+        Mock(),
+        factory,
+        "user",
+        "setup",
+        now=datetime(2030, 3, 5, tzinfo=timezone.utc),
+    )
+
+    assert result.scheduled_for == datetime(2030, 3, 31, 9, 15, tzinfo=UK_TIMEZONE)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("failure_point", ["registration", "commit"])
+def test_skip_failure_keeps_pending_occurrence_and_job(tmp_path, failure_point):
+    from sqlalchemy.orm import Session
+
+    from app.services.schedules import skip_pending_transfer
+
+    class FailingSession(Session):
+        def commit(self):
+            raise RuntimeError("commit failed")
+
+    engine, normal_factory, factory = _skip_fixture(
+        tmp_path,
+        "skip-failure.db",
+        FailingSession if failure_point == "commit" else None,
+    )
+    scheduler = Mock()
+    if failure_point == "registration":
+        scheduler.schedule.side_effect = RuntimeError("registration failed")
+
+    with pytest.raises(RuntimeError, match="failed"):
+        skip_pending_transfer(
+            scheduler,
+            factory,
+            "user",
+            "setup",
+            now=datetime(2030, 1, 1, tzinfo=timezone.utc),
+        )
+
+    with normal_factory() as session:
+        assert session.get(ScheduledTransfer, "pending-transfer").status == "pending"
+        assert session.query(ScheduledTransfer).count() == 1
+    if failure_point == "commit":
+        scheduler.remove.assert_called_once_with(scheduler.schedule.call_args.args[0])
+    else:
+        scheduler.remove.assert_not_called()
+    engine.dispose()
+
+
+def test_skip_waiting_on_execution_does_not_skip_the_successor(
+    tmp_path, monkeypatch
+):
+    from threading import Lock
+
+    from app.domain.transfers import NoPendingTransferError
+    from app.services import schedules
+
+    engine, factory, _ = _skip_fixture(tmp_path, "skip-race.db")
+
+    class ExecutionHoldsLock:
+        """Finish the pending occurrence while skip waits for the user lock."""
+
+        def __init__(self):
+            self.lock = Lock()
+
+        def acquire(self):
+            with factory() as session:
+                session.get(ScheduledTransfer, "pending-transfer").status = "completed"
+                session.add(
+                    ScheduledTransfer(
+                        transfer_id="successor",
+                        setup_id="setup",
+                        scheduled_for=datetime(2030, 2, 28, 9, 15, tzinfo=timezone.utc),
+                        status="pending",
+                    )
+                )
+                session.commit()
+            self.lock.acquire()
+
+        def release(self):
+            self.lock.release()
+
+    monkeypatch.setattr(
+        schedules, "user_execution_lock", lambda user_id: ExecutionHoldsLock()
+    )
+    scheduler = Mock()
+
+    with pytest.raises(NoPendingTransferError):
+        schedules.skip_pending_transfer(
+            scheduler,
+            factory,
+            "user",
+            "setup",
+            now=datetime(2030, 1, 1, tzinfo=timezone.utc),
+        )
+
+    with factory() as session:
+        assert session.get(ScheduledTransfer, "successor").status == "pending"
+    scheduler.schedule.assert_not_called()
+    scheduler.remove.assert_not_called()
+    engine.dispose()

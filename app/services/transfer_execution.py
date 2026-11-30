@@ -229,9 +229,9 @@ def _finalize_occurrence(
             transfer.status = status
             transfer.executed_at = executed_at
             if setup.status == "active":
-                next_scheduled_for = _next_occurrence(setup, transfer.scheduled_for)
-                while next_scheduled_for <= executed_at:
-                    next_scheduled_for = _next_occurrence(setup, next_scheduled_for)
+                next_scheduled_for = next_future_occurrence(
+                    setup, transfer.scheduled_for, executed_at
+                )
                 next_transfer = ScheduledTransfer(
                     setup_id=setup.setup_id,
                     scheduled_for=next_scheduled_for,
@@ -250,6 +250,16 @@ def _finalize_occurrence(
         if next_job_registered and next_transfer is not None:
             scheduler.remove(next_transfer.transfer_id)
         raise
+
+
+def next_future_occurrence(
+    setup: ScheduledTransferSetup, previous: datetime, now: datetime
+) -> datetime:
+    """Return the first occurrence after ``previous`` that is later than ``now``."""
+    next_scheduled_for = _next_occurrence(setup, previous)
+    while next_scheduled_for <= now:
+        next_scheduled_for = _next_occurrence(setup, next_scheduled_for)
+    return next_scheduled_for
 
 
 def _next_occurrence(setup: ScheduledTransferSetup, previous: datetime) -> datetime:

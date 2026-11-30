@@ -25,6 +25,7 @@ from app.domain.errors import SessionAuthenticationError
 from app.domain.scheduling import TransferJobs
 from app.domain.transfers import (
     InvalidScheduleError,
+    NoPendingTransferError,
     ScheduledTransferDetails,
     ScheduleNotFoundError,
     ScheduleQuotaExceededError,
@@ -40,6 +41,7 @@ from app.services.schedules import (
     cancel_scheduled_transfer,
     list_scheduled_transfers,
     schedule_transfer,
+    skip_pending_transfer,
 )
 from app.services.sessions import logout_session
 
@@ -221,6 +223,40 @@ def cancel_transfer_schedule(
         ) from exc
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/schedule-transfer/{setup_id}/skip",
+    response_model=ScheduledTransferResponse,
+)
+def skip_transfer(
+    setup_id: str,
+    authentication: MonzoSession = Depends(monzo_session),
+    session_factory: SessionFactory = Depends(get_session_factory),
+    scheduler: TransferJobs = Depends(get_transfer_jobs),
+) -> ScheduledTransferResponse:
+    try:
+        transfer = skip_pending_transfer(
+            scheduler,
+            session_factory,
+            authentication.user_id,
+            setup_id,
+        )
+    except ScheduleNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail="Scheduled transfer not found"
+        ) from exc
+    except NoPendingTransferError as exc:
+        raise HTTPException(
+            status_code=409, detail="No pending transfer to skip"
+        ) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Scheduled transfer storage is unavailable",
+        ) from exc
+
+    return _transfer_response(transfer)
 
 
 def _transfer_response(transfer: ScheduledTransferDetails) -> ScheduledTransferResponse:
