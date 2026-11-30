@@ -788,3 +788,110 @@ def test_schedule_transfer_requires_authentication(client):
     )
 
     assert response.status_code == 401
+
+
+def _create_weekly_schedule(client, settings, scheduled_at):
+    return client.post(
+        "/schedule-transfer",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={
+            "datetime": scheduled_at.isoformat(),
+            "interval": "weekly",
+            "type": "deposit",
+            "amount": 500,
+            "pot_id": "pot_123",
+            "account_id": "acc_123",
+        },
+    ).json()
+
+
+def test_skipping_pending_transfer_schedules_the_next_occurrence(client, settings):
+    _save_credential(client)
+    headers = {"Authorization": f"Bearer {_session_token(settings)}"}
+    scheduled_at = (datetime.now(UK_TIMEZONE) + timedelta(days=2)).replace(
+        second=0, microsecond=0
+    )
+    created = _create_weekly_schedule(client, settings, scheduled_at)
+
+    response = client.post(
+        f"/schedule-transfer/{created['setup_id']}/skip", headers=headers
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["setup_id"] == created["setup_id"]
+    assert body["transfer_id"] != created["transfer_id"]
+    assert body["status"] == "pending"
+    assert body["setup_status"] == "active"
+    assert datetime.fromisoformat(body["scheduled_for"]) == (
+        scheduled_at + timedelta(weeks=1)
+    )
+    scheduler = client.app.state.resources.scheduler
+    assert scheduler.get_job(created["transfer_id"]) is None
+    assert scheduler.get_job(body["transfer_id"]) is not None
+    skipped = client.get(
+        "/scheduled-transfers", headers=headers, params={"status": "skipped"}
+    ).json()
+    assert [item["transfer_id"] for item in skipped["items"]] == [
+        created["transfer_id"]
+    ]
+    default = client.get("/scheduled-transfers", headers=headers).json()
+    assert [item["transfer_id"] for item in default["items"]] == [
+        body["transfer_id"]
+    ]
+
+
+def test_skipped_occurrence_does_not_execute_if_its_job_still_fires(client, settings):
+    _save_credential(client)
+    scheduled_at = (datetime.now(UK_TIMEZONE) + timedelta(days=2)).replace(
+        second=0, microsecond=0
+    )
+    created = _create_weekly_schedule(client, settings, scheduled_at)
+    client.post(
+        f"/schedule-transfer/{created['setup_id']}/skip",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+    )
+
+    with respx.mock(assert_all_called=False) as monzo_mock:
+        deposit = monzo_mock.put("https://api.monzo.com/pots/pot_123/deposit")
+        execute_scheduled_transfer(
+            created["transfer_id"],
+            client.app.state.resources.transfer_jobs,
+            client.app.state.resources.session_factory,
+            settings,
+        )
+
+    assert not deposit.called
+    with client.app.state.resources.session_factory() as session:
+        statuses = [
+            transfer.status
+            for transfer in session.query(ScheduledTransfer).filter_by(
+                setup_id=created["setup_id"]
+            )
+        ]
+    assert sorted(statuses) == ["pending", "skipped"]
+
+
+def test_skip_rejects_unknown_and_inactive_setups(client, settings):
+    _save_credential(client)
+    headers = {"Authorization": f"Bearer {_session_token(settings)}"}
+    scheduled_at = (datetime.now(UK_TIMEZONE) + timedelta(days=2)).replace(
+        second=0, microsecond=0
+    )
+    created = _create_weekly_schedule(client, settings, scheduled_at)
+
+    missing = client.post("/schedule-transfer/missing-setup/skip", headers=headers)
+    client.delete(f"/schedule-transfer/{created['setup_id']}", headers=headers)
+    cancelled = client.post(
+        f"/schedule-transfer/{created['setup_id']}/skip", headers=headers
+    )
+
+    assert missing.status_code == 404
+    assert cancelled.status_code == 409
+    assert cancelled.json()["detail"] == "No pending transfer to skip"
+
+
+def test_skip_requires_authentication(client):
+    response = client.post("/schedule-transfer/any-setup/skip")
+
+    assert response.status_code == 401

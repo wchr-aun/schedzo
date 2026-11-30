@@ -46,6 +46,7 @@ EVENTS = frozenset(
         "monzo_request_transport_failed",
         "scheduled_transfer_created",
         "scheduled_transfer_cancelled",
+        "scheduled_transfer_skipped",
         "app_session_logged_out",
         "endpoint_entered",
     }

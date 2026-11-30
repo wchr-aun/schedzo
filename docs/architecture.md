@@ -38,7 +38,7 @@ session factory, never a live session.
 
 `ScheduleTransferRequest.to_command()` converts HTTP input into a validated
 `ScheduleTransferCommand`. The command also validates inputs when constructed by
-non-HTTP callers. `services/schedules.py` creates, lists, cancels, and resumes
+non-HTTP callers. `services/schedules.py` creates, lists, skips, cancels, and resumes
 schedules. Creation and listing return `ScheduledTransferDetails`, rather than
 SQLAlchemy models or APScheduler jobs.
 

@@ -1,4 +1,4 @@
-"""Application workflows for scheduling and cancelling transfers."""
+"""Application workflows for scheduling, skipping, and cancelling transfers."""
 
 from datetime import datetime, timedelta, timezone
 from uuid import uuid6
@@ -15,6 +15,7 @@ from app.domain.time import UK_TIMEZONE
 from app.domain.time import as_utc as _as_utc
 from app.domain.transfers import (
     InvalidScheduleError,
+    NoPendingTransferError,
     ScheduledTransferDetails,
     ScheduledTransfersPage,
     ScheduleNotFoundError,
@@ -26,6 +27,7 @@ from app.domain.transfers import (
 )
 from app.observability import get_logger
 from app.services.authorization import decode_user_id
+from app.services.transfer_execution import next_future_occurrence
 from app.services.user_locks import user_execution_lock
 
 MAX_ACTIVE_SCHEDULES_PER_USER = 50
@@ -265,6 +267,112 @@ def _cancel_scheduled_transfer_locked(
         len(transfer_ids),
     )
     return None
+
+
+def skip_pending_transfer(
+    scheduler: TransferJobs,
+    session_factory: SessionFactory,
+    user_id: str,
+    setup_id: str,
+    *,
+    now: datetime | None = None,
+) -> ScheduledTransferDetails:
+    """Skip a setup's pending occurrence and schedule the one after it."""
+    # Read the target before waiting for the lock: if it executes meanwhile,
+    # its successor must not be skipped in its place.
+    expected_transfer_id = _pending_transfer_id(session_factory, setup_id)
+    lock = user_execution_lock(user_id)
+    lock.acquire()
+    try:
+        return _skip_pending_transfer_locked(
+            scheduler,
+            session_factory,
+            user_id,
+            setup_id,
+            expected_transfer_id,
+            now=now,
+        )
+    finally:
+        lock.release()
+
+
+def _pending_transfer_id(session_factory: SessionFactory, setup_id: str) -> str | None:
+    with session_factory() as session:
+        return session.scalar(
+            select(ScheduledTransfer.transfer_id)
+            .where(
+                ScheduledTransfer.setup_id == setup_id,
+                ScheduledTransfer.status == "pending",
+            )
+            .order_by(ScheduledTransfer.scheduled_for)
+        )
+
+
+def _skip_pending_transfer_locked(
+    scheduler: TransferJobs,
+    session_factory: SessionFactory,
+    user_id: str,
+    setup_id: str,
+    expected_transfer_id: str | None,
+    *,
+    now: datetime | None,
+) -> ScheduledTransferDetails:
+    current_time = now or datetime.now(timezone.utc)
+    next_transfer: ScheduledTransfer | None = None
+    job_registered = False
+    try:
+        with session_factory() as session:
+            setup = session.get(ScheduledTransferSetup, setup_id)
+            if setup is None or setup.user_id != user_id:
+                raise ScheduleNotFoundError
+            skipped = session.scalars(
+                select(ScheduledTransfer)
+                .where(
+                    ScheduledTransfer.setup_id == setup_id,
+                    ScheduledTransfer.status == "pending",
+                )
+                .order_by(ScheduledTransfer.scheduled_for)
+            ).first()
+            if (
+                setup.status != "active"
+                or skipped is None
+                or skipped.transfer_id != expected_transfer_id
+            ):
+                raise NoPendingTransferError
+
+            skipped.status = "skipped"
+            skipped_transfer_id = skipped.transfer_id
+            next_transfer = ScheduledTransfer(
+                setup_id=setup_id,
+                scheduled_for=next_future_occurrence(
+                    setup, skipped.scheduled_for, current_time
+                ),
+                status="pending",
+            )
+            session.add(next_transfer)
+            session.flush()
+            scheduler.schedule(
+                next_transfer.transfer_id,
+                next_transfer.scheduled_for,
+                replace_existing=False,
+            )
+            job_registered = True
+            result = _transfer_details(setup, next_transfer)
+            session.commit()
+    except Exception:
+        if job_registered and next_transfer is not None:
+            scheduler.remove(next_transfer.transfer_id)
+        raise
+
+    scheduler.remove(skipped_transfer_id)
+    logger.info(
+        "scheduled_transfer_skipped setup_id=%s skipped_transfer_id=%s "
+        "transfer_id=%s",
+        setup_id,
+        skipped_transfer_id,
+        result.transfer_id,
+    )
+    return result
 
 
 def disconnect_user_schedules(

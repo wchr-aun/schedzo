@@ -122,6 +122,7 @@ Disconnect invalidates all sessions for the user.
 | `GET /pots?current_account_id=<account_id>` | Savings pots |
 | `GET /scheduled-transfers` | Paginated transfer occurrences and their setup status |
 | `POST /schedule-transfer` | Create a recurring schedule |
+| `POST /schedule-transfer/<setup_id>/skip` | Skip the setup's pending occurrence and schedule the next one; returns the new occurrence, or 409 if nothing is pending |
 | `DELETE /schedule-transfer/<setup_id>` | Deactivate the setup and cancel its pending occurrence; returns 204 |
 | `POST /logout` | Revoke the current app session; preserves schedules and the Monzo connection; returns 204 |
 | `POST /disconnect` | Deactivate schedules, cancel pending transfers, revoke all app sessions, and disconnect Monzo |
@@ -129,7 +130,8 @@ Disconnect invalidates all sessions for the user.
 Transfer history returns `items`, `total`, `limit`, and `offset`. The default
 limit is 50 (maximum 100); offset defaults to 0. Filter by `account_id`, `pot_id`,
 or comma-separated `status` values: `pending`, `running`, `completed`, `failed`,
-and `cancelled`. The default status filter excludes cancelled transfers.
+`cancelled`, and `skipped`. The default status filter excludes cancelled and
+skipped transfers.
 
 Disconnect lets any in-flight transfer finish before cancelling pending work.
 It returns 204 after confirmed provider revocation, or 202 when revocation
@@ -164,7 +166,9 @@ requirement or application-level monetary caps.
 
 Monthly schedules on days 29–31 use the last valid day of shorter months, then
 return to the requested day when it exists. Each setup is active or deactivated;
-its occurrences are pending, running, completed, failed, or cancelled. Recurrence
+its occurrences are pending, running, completed, failed, cancelled, or skipped.
+Skipping keeps the setup active and moves to the first occurrence after the skipped
+one that is still in the future. A running occurrence cannot be skipped. Recurrence
 continues after completed or failed occurrences while the setup remains active.
 On restart, pending and interrupted running occurrences from active setups are
 restored, with overdue work scheduled immediately. After execution, the next

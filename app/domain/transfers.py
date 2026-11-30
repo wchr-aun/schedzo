@@ -27,6 +27,7 @@ class TransferStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    SKIPPED = "skipped"
 
 
 class InvalidScheduleError(ValueError):
@@ -35,6 +36,10 @@ class InvalidScheduleError(ValueError):
 
 class ScheduleNotFoundError(LookupError):
     """The requested setup does not exist for the authenticated user."""
+
+
+class NoPendingTransferError(LookupError):
+    """The setup has no pending occurrence that can be skipped."""
 
 
 class ScheduleQuotaExceededError(ValueError):
