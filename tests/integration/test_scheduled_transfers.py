@@ -1338,7 +1338,10 @@ def test_editing_rule_without_datetime_requires_pending_date_to_fit(
             assert (setup.month_end_offset, setup.amount) == (None, 500)
 
 
-def test_editing_without_rule_keeps_month_end_rule(client, settings):
+@pytest.mark.parametrize(
+    "body", [{"amount": 900}, {"amount": 900, "month_end_offset": 1}]
+)
+def test_editing_without_rule_keeps_month_end_rule(client, settings, body):
     _save_credential(client)
     created = _create_schedule(
         client,
@@ -1351,12 +1354,57 @@ def test_editing_without_rule_keeps_month_end_rule(client, settings):
     response = client.patch(
         f"/schedule-transfer/{created['setup_id']}",
         headers={"Authorization": f"Bearer {_session_token(settings)}"},
-        json={"amount": 900},
+        json=body,
     )
 
     assert response.status_code == 200
     assert response.json()["month_end_offset"] == 1
     assert response.json()["transfer_id"] == created["transfer_id"]
+
+
+def test_editing_rule_keeps_local_time_when_pending_is_shifted_by_clock_change(
+    client, settings
+):
+    _save_credential(client)
+    # A 01:30 schedule whose pending occurrence lands in the 31 March 2030
+    # spring-forward gap is stored at 01:30 UTC, which is 02:30 BST.
+    with client.app.state.resources.session_factory() as session:
+        session.add_all(
+            [
+                ScheduledTransferSetup(
+                    setup_id="dst-setup",
+                    user_id="user_test123",
+                    scheduled_date=datetime(2030, 1, 31).date(),
+                    hour=1,
+                    minute=30,
+                    interval="monthly",
+                    transfer_type="deposit",
+                    amount=500,
+                    pot_id="pot_123",
+                    account_id="acc_123",
+                    status="active",
+                ),
+                ScheduledTransfer(
+                    transfer_id="dst-transfer",
+                    setup_id="dst-setup",
+                    scheduled_for=datetime(2030, 3, 31, 1, 30, tzinfo=timezone.utc),
+                    status="pending",
+                ),
+            ]
+        )
+        session.commit()
+
+    response = client.patch(
+        "/schedule-transfer/dst-setup",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={"month_end_offset": 0},
+    )
+
+    assert response.status_code == 200
+    with client.app.state.resources.session_factory() as session:
+        setup = session.get(ScheduledTransferSetup, "dst-setup")
+        assert setup is not None
+        assert (setup.month_end_offset, setup.hour, setup.minute) == (0, 1, 30)
 
 
 @pytest.mark.parametrize(
