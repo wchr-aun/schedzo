@@ -35,6 +35,7 @@ from app.schemas.tasks import (
     ScheduledTransferResponse,
     ScheduledTransfersPageResponse,
     ScheduleTransferRequest,
+    UpdateScheduledTransferRequest,
 )
 from app.services.disconnection import disconnect_user
 from app.services.schedules import (
@@ -42,6 +43,7 @@ from app.services.schedules import (
     list_scheduled_transfers,
     schedule_transfer,
     skip_pending_transfer,
+    update_scheduled_transfer,
 )
 from app.services.sessions import logout_session
 
@@ -186,6 +188,49 @@ def create_scheduled_transfer(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ScheduleQuotaExceededError as exc:
         raise HTTPException(status_code=429, detail="Schedule quota reached") from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Scheduled transfer storage is unavailable",
+        ) from exc
+
+    return _transfer_response(transfer)
+
+
+@router.patch(
+    "/schedule-transfer/{setup_id}",
+    response_model=ScheduledTransferResponse,
+)
+def edit_scheduled_transfer(
+    setup_id: str,
+    update_request: UpdateScheduledTransferRequest,
+    authentication: MonzoSession = Depends(monzo_session),
+    settings: Settings = Depends(get_settings),
+    session_factory: SessionFactory = Depends(get_session_factory),
+    scheduler: TransferJobs = Depends(get_transfer_jobs),
+) -> ScheduledTransferResponse:
+    try:
+        transfer = update_scheduled_transfer(
+            scheduler,
+            session_factory,
+            settings,
+            authentication.user_id,
+            setup_id,
+            update_request.to_command(),
+            session_token=authentication.session_token,
+        )
+    except SessionAuthenticationError:
+        raise HTTPException(status_code=401, detail="Session revoked") from None
+    except ScheduleNotFoundError as exc:
+        raise HTTPException(
+            status_code=404, detail="Scheduled transfer not found"
+        ) from exc
+    except NoPendingTransferError as exc:
+        raise HTTPException(
+            status_code=409, detail="Scheduled transfer has no pending occurrence"
+        ) from exc
+    except InvalidScheduleError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=503,

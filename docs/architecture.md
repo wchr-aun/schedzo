@@ -38,9 +38,12 @@ session factory, never a live session.
 
 `ScheduleTransferRequest.to_command()` converts HTTP input into a validated
 `ScheduleTransferCommand`. The command also validates inputs when constructed by
-non-HTTP callers. `services/schedules.py` creates, lists, skips, cancels, and resumes
-schedules. Creation and listing return `ScheduledTransferDetails`, rather than
-SQLAlchemy models or APScheduler jobs.
+non-HTTP callers. `services/schedules.py` creates, lists, edits, skips, cancels, and
+resumes schedules. Creation, editing, and listing return `ScheduledTransferDetails`,
+rather than SQLAlchemy models or APScheduler jobs. `UpdateScheduleCommand` carries an
+edited amount or datetime. A datetime edit cancels the pending occurrence and
+registers a replacement, so a job that already fired for the old occurrence
+finds it cancelled.
 
 `domain/recurrence.py` operates on a `Recurrence` value. It preserves UK-local
 schedule times across daylight-saving changes and clamps monthly occurrences to

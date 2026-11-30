@@ -244,3 +244,46 @@ def test_month_end_offset_migration_keeps_existing_setups_on_their_date(
             for column in db.execute("PRAGMA table_info(scheduled_transfer_setups)")
         }
     assert "month_end_offset" not in columns
+
+
+def test_transfer_amount_migration_backfills_executed_history(
+    tmp_path, monkeypatch, settings
+):
+    path = tmp_path / "transfer-amount.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{path}")
+    monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", settings.token_encryption_key)
+    monkeypatch.setattr("app.config.ENV_FILE", tmp_path / "missing.env")
+    config = Config("alembic.ini")
+    command.upgrade(config, "0019_month_end_offset")
+    now = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO scheduled_transfer_setups (setup_id, user_id, date, hour, minute, interval, type, amount, pot_id, account_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "setup",
+                "user",
+                "2030-01-30",
+                9,
+                15,
+                "daily",
+                "deposit",
+                100,
+                "pot",
+                "account",
+                "active",
+                now,
+            ),
+        )
+        db.executemany(
+            "INSERT INTO scheduled_transfers (transfer_id, setup_id, scheduled_for, created_at, status) VALUES (?, 'setup', ?, ?, ?)",
+            [(status, now, now, status) for status in ("completed", "pending")],
+        )
+
+    command.upgrade(config, "head")
+
+    with sqlite3.connect(path) as db:
+        rows = db.execute(
+            "SELECT status, amount FROM scheduled_transfers ORDER BY status"
+        ).fetchall()
+    assert rows == [("completed", 100), ("pending", None)]
+    command.downgrade(config, "0019_month_end_offset")

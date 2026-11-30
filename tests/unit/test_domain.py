@@ -9,6 +9,7 @@ from app.domain.transfers import (
     ScheduleTransferCommand,
     TransferInterval,
     TransferType,
+    UpdateScheduleCommand,
 )
 
 
@@ -82,6 +83,21 @@ def test_month_end_offset_accepts_the_selected_day(scheduled_for, offset):
     )
 
     assert command.month_end_offset == offset
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"amount": True},
+        {"amount": 0},
+        {"scheduled_for": datetime(2030, 1, 1, 9)},
+        {"scheduled_for": datetime(2030, 7, 1, 9, tzinfo=timezone.utc)},
+    ],
+)
+def test_non_http_update_callers_cannot_bypass_validation(changes):
+    with pytest.raises(InvalidScheduleError):
+        UpdateScheduleCommand(**changes)
 
 
 def test_authentication_contexts_hide_credentials():

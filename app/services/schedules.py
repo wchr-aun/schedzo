@@ -1,4 +1,4 @@
-"""Application workflows for scheduling, skipping, and cancelling transfers."""
+"""Application workflows for scheduling, editing, skipping, and cancelling transfers."""
 
 from datetime import datetime, timedelta, timezone
 from uuid import uuid6
@@ -24,6 +24,8 @@ from app.domain.transfers import (
     TransferInterval,
     TransferStatus,
     TransferType,
+    UpdateScheduleCommand,
+    validate_month_end_offset,
 )
 from app.observability import get_logger
 from app.services.authorization import decode_user_id
@@ -97,7 +99,7 @@ def _transfer_details(
         created_at=_as_utc(transfer.created_at).astimezone(UK_TIMEZONE),
         interval=TransferInterval(setup.interval),
         transfer_type=TransferType(setup.transfer_type),
-        amount=setup.amount,
+        amount=transfer.amount if transfer.amount is not None else setup.amount,
         setup_status=setup.status,
         status=transfer.status,
         executed_at=(
@@ -222,6 +224,113 @@ def schedule_transfer(
         )
     finally:
         lock.release()
+
+
+def update_scheduled_transfer(
+    scheduler: TransferJobs,
+    session_factory: SessionFactory,
+    settings: Settings,
+    user_id: str,
+    setup_id: str,
+    command: UpdateScheduleCommand,
+    *,
+    session_token: str | None = None,
+) -> ScheduledTransferDetails:
+    """Change a setup's amount or datetime and return its pending occurrence."""
+    lock = user_execution_lock(user_id)
+    lock.acquire()
+    try:
+        if (
+            session_token is not None
+            and decode_user_id(session_token, settings, session_factory) != user_id
+        ):
+            raise SessionAuthenticationError
+        return _update_scheduled_transfer_locked(
+            scheduler, session_factory, user_id, setup_id, command
+        )
+    finally:
+        lock.release()
+
+
+def _update_scheduled_transfer_locked(
+    scheduler: TransferJobs,
+    session_factory: SessionFactory,
+    user_id: str,
+    setup_id: str,
+    command: UpdateScheduleCommand,
+) -> ScheduledTransferDetails:
+    next_transfer: ScheduledTransfer | None = None
+    job_registered = False
+    replaced_ids: list[str] = []
+    try:
+        with session_factory() as session:
+            setup = session.get(ScheduledTransferSetup, setup_id)
+            if setup is None or setup.user_id != user_id:
+                raise ScheduleNotFoundError
+            pending = session.scalars(
+                select(ScheduledTransfer)
+                .where(
+                    ScheduledTransfer.setup_id == setup_id,
+                    ScheduledTransfer.status == "pending",
+                )
+                .order_by(ScheduledTransfer.scheduled_for)
+            ).all()
+            if setup.status != "active" or not pending:
+                raise NoPendingTransferError
+
+            if command.amount is not None:
+                setup.amount = command.amount
+            current = pending[0]
+            if command.scheduled_for is not None:
+                scheduled_at = command.scheduled_for.astimezone(UK_TIMEZONE)
+                if scheduled_at <= datetime.now(timezone.utc):
+                    raise InvalidScheduleError("datetime must be in the future")
+                if setup.month_end_offset is not None:
+                    validate_month_end_offset(
+                        setup.month_end_offset,
+                        TransferInterval(setup.interval),
+                        scheduled_at,
+                    )
+                setup.scheduled_date = scheduled_at.date()
+                setup.hour = scheduled_at.hour
+                setup.minute = scheduled_at.minute
+                # Replace the occurrence so an already-fired job for the old
+                # occurrence finds it cancelled instead of running early.
+                for transfer in pending:
+                    transfer.status = "cancelled"
+                replaced_ids = [transfer.transfer_id for transfer in pending]
+                next_transfer = ScheduledTransfer(
+                    setup_id=setup_id,
+                    scheduled_for=scheduled_at.astimezone(timezone.utc),
+                    status="pending",
+                )
+                session.add(next_transfer)
+                session.flush()
+                scheduler.schedule(
+                    next_transfer.transfer_id,
+                    next_transfer.scheduled_for,
+                    replace_existing=False,
+                )
+                job_registered = True
+                current = next_transfer
+            result = _transfer_details(setup, current)
+            session.commit()
+    except Exception:
+        if job_registered and next_transfer is not None:
+            scheduler.remove(next_transfer.transfer_id)
+        raise
+
+    for transfer_id in replaced_ids:
+        scheduler.remove(transfer_id)
+    logger.info(
+        "scheduled_transfer_updated setup_id=%s transfer_id=%s amount_changed=%s "
+        "datetime_changed=%s",
+        result.setup_id,
+        result.transfer_id,
+        command.amount is not None,
+        command.scheduled_for is not None,
+    )
+    return result
 
 
 def cancel_scheduled_transfer(

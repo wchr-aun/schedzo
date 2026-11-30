@@ -35,12 +35,12 @@ def _session_token(settings, user_id="user_test123"):
     )
 
 
-def _save_credential(client):
+def _save_credential(client, user_id="user_test123"):
     now = datetime.now(timezone.utc)
     with client.app.state.resources.session_factory() as session:
         session.add(
             MonzoCredential(
-                user_id="user_test123",
+                user_id=user_id,
                 access_token=encrypt_token(
                     "test-access-token", client.app.state.resources.settings
                 ),
@@ -991,3 +991,238 @@ def test_skip_requires_authentication(client):
     response = client.post("/schedule-transfer/any-setup/skip")
 
     assert response.status_code == 401
+
+
+def _create_schedule(client, settings, **changes):
+    scheduled_at = (datetime.now(UK_TIMEZONE) + timedelta(days=2)).replace(
+        second=0, microsecond=0
+    )
+    body = {
+        "datetime": scheduled_at.isoformat(),
+        "interval": "weekly",
+        "type": "deposit",
+        "amount": 500,
+        "pot_id": "pot_123",
+        "account_id": "acc_123",
+    } | changes
+    response = client.post(
+        "/schedule-transfer",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json=body,
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_editing_amount_keeps_occurrence_and_is_used_at_execution(client, settings):
+    _save_credential(client)
+    created = _create_schedule(client, settings)
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={"amount": 900},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["transfer_id"] == created["transfer_id"]
+    assert body["amount"] == 900
+    assert body["scheduled_for"] == created["scheduled_for"]
+    assert client.app.state.resources.scheduler.get_job(created["transfer_id"])
+
+    with respx.mock(assert_all_called=True) as monzo_mock:
+        deposit = monzo_mock.put("https://api.monzo.com/pots/pot_123/deposit").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        monzo_mock.post("https://api.monzo.com/feed").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        execute_scheduled_transfer(
+            created["transfer_id"],
+            client.app.state.resources.transfer_jobs,
+            client.app.state.resources.session_factory,
+            settings,
+        )
+
+    form = parse_qs(deposit.calls.last.request.content.decode())
+    assert form["amount"] == ["900"]
+
+
+def test_editing_amount_keeps_executed_history_amount(client, settings):
+    _save_credential(client)
+    created = _create_schedule(client, settings)
+    headers = {"Authorization": f"Bearer {_session_token(settings)}"}
+    with respx.mock(assert_all_called=True) as monzo_mock:
+        monzo_mock.put("https://api.monzo.com/pots/pot_123/deposit").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        monzo_mock.post("https://api.monzo.com/feed").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        execute_scheduled_transfer(
+            created["transfer_id"],
+            client.app.state.resources.transfer_jobs,
+            client.app.state.resources.session_factory,
+            settings,
+        )
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers=headers,
+        json={"amount": 900},
+    )
+
+    assert response.status_code == 200
+    listed = client.get("/scheduled-transfers", headers=headers).json()["items"]
+    assert {item["status"]: item["amount"] for item in listed} == {
+        "completed": 500,
+        "pending": 900,
+    }
+
+
+def test_editing_datetime_replaces_pending_occurrence(client, settings):
+    _save_credential(client)
+    created = _create_schedule(client, settings)
+    new_time = (datetime.now(UK_TIMEZONE) + timedelta(days=5)).replace(
+        hour=7, minute=45, second=0, microsecond=0
+    )
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={"datetime": new_time.isoformat()},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["transfer_id"] != created["transfer_id"]
+    assert body["amount"] == 500
+    assert body["status"] == "pending"
+    assert datetime.fromisoformat(body["scheduled_for"]) == new_time
+    scheduler = client.app.state.resources.scheduler
+    assert scheduler.get_job(created["transfer_id"]) is None
+    assert scheduler.get_job(body["transfer_id"]).next_run_time == new_time
+    with client.app.state.resources.session_factory() as session:
+        setup = session.get(ScheduledTransferSetup, created["setup_id"])
+        old = session.get(ScheduledTransfer, created["transfer_id"])
+        assert setup is not None
+        assert (setup.scheduled_date, setup.hour, setup.minute) == (
+            new_time.date(),
+            7,
+            45,
+        )
+        assert old is not None
+        assert old.status == "cancelled"
+
+    # A job for the replaced occurrence that already fired must not transfer.
+    with respx.mock(assert_all_called=False) as monzo_mock:
+        execute_scheduled_transfer(
+            created["transfer_id"],
+            client.app.state.resources.transfer_jobs,
+            client.app.state.resources.session_factory,
+            settings,
+        )
+        assert not monzo_mock.calls
+
+
+@pytest.mark.parametrize(
+    ("new_datetime", "status_code"),
+    [("2030-01-29T09:15:00Z", 422), ("2030-02-27T10:00:00Z", 200)],
+)
+def test_editing_month_end_schedule_keeps_offset_day(
+    client, settings, new_datetime, status_code
+):
+    _save_credential(client)
+    created = _create_schedule(
+        client,
+        settings,
+        datetime="2030-01-30T09:15:00Z",
+        interval="monthly",
+        month_end_offset=1,
+    )
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={"datetime": new_datetime},
+    )
+
+    assert response.status_code == status_code
+    if status_code == 422:
+        assert response.json() == {
+            "detail": "datetime must fall on the day selected by month_end_offset"
+        }
+    else:
+        assert response.json()["month_end_offset"] == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"amount": None},
+        {"amount": 0},
+        {"amount": 1.5},
+        {"datetime": "2030-07-01T09:30:00Z"},
+        {"interval": "daily"},
+    ],
+)
+def test_editing_schedule_rejects_invalid_body(client, settings, body):
+    _save_credential(client)
+    created = _create_schedule(client, settings)
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json=body,
+    )
+
+    assert response.status_code == 422
+
+
+def test_editing_schedule_rejects_past_datetime(client, settings):
+    _save_credential(client)
+    created = _create_schedule(client, settings)
+    past = (datetime.now(UK_TIMEZONE) - timedelta(days=1)).replace(
+        second=0, microsecond=0
+    )
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={"datetime": past.isoformat(), "amount": 900},
+    )
+
+    assert response.status_code == 422
+    assert response.json() == {"detail": "datetime must be in the future"}
+    with client.app.state.resources.session_factory() as session:
+        setup = session.get(ScheduledTransferSetup, created["setup_id"])
+        assert setup is not None
+        assert setup.amount == 500
+
+
+def test_editing_cancelled_or_unknown_schedule_is_rejected(client, settings):
+    _save_credential(client)
+    _save_credential(client, "user_other")
+    created = _create_schedule(client, settings)
+    headers = {"Authorization": f"Bearer {_session_token(settings)}"}
+    client.delete(f"/schedule-transfer/{created['setup_id']}", headers=headers)
+
+    cancelled = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers=headers,
+        json={"amount": 900},
+    )
+    unknown = client.patch(
+        "/schedule-transfer/missing", headers=headers, json={"amount": 900}
+    )
+    other_user = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings, 'user_other')}"},
+        json={"amount": 900},
+    )
+
+    assert cancelled.status_code == 409
+    assert unknown.status_code == 404
+    assert other_user.status_code == 404

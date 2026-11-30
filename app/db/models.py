@@ -189,4 +189,6 @@ class ScheduledTransfer(Base):
     executed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Amount sent, recorded when the occurrence is claimed for execution.
+    amount: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
