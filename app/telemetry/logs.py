@@ -47,6 +47,7 @@ EVENTS = frozenset(
         "scheduled_transfer_created",
         "scheduled_transfer_cancelled",
         "scheduled_transfer_skipped",
+        "scheduled_transfer_updated",
         "app_session_logged_out",
         "endpoint_entered",
     }

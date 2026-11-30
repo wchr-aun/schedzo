@@ -123,6 +123,7 @@ Disconnect invalidates all sessions for the user.
 | `GET /scheduled-transfers` | Paginated transfer occurrences and their setup status |
 | `POST /schedule-transfer` | Create a recurring schedule |
 | `POST /schedule-transfer/<setup_id>/skip` | Skip the setup's pending occurrence and schedule the next one; returns the new occurrence, or 409 if nothing is pending |
+| `PATCH /schedule-transfer/<setup_id>` | Change an active schedule's `amount` and/or `datetime`; returns its pending occurrence |
 | `DELETE /schedule-transfer/<setup_id>` | Deactivate the setup and cancel its pending occurrence; returns 204 |
 | `POST /logout` | Revoke the current app session; preserves schedules and the Monzo connection; returns 204 |
 | `POST /disconnect` | Deactivate schedules, cancel pending transfers, revoke all app sessions, and disconnect Monzo |
@@ -171,7 +172,19 @@ month instead, add `month_end_offset`: `0` is the last day, `1` the second last,
 and `datetime` must fall on that day of its month. For example, `"datetime":
 "2030-01-30T09:15:00Z"` with `"month_end_offset": 1` runs on 30 January,
 27 February, 30 March, then 29 April. Responses include `month_end_offset`, which
-is `null` for date-based schedules. Each setup is active or deactivated;
+is `null` for date-based schedules.
+
+To edit an active schedule, send `amount`, `datetime`, or both to
+`PATCH /schedule-transfer/<setup_id>`. Other fields are rejected. A new amount
+applies to the pending occurrence and later ones; executed occurrences keep
+the amount they sent. A new `datetime` must be in the
+future; it cancels the pending occurrence, creates a replacement with a new
+`transfer_id`, and becomes the time and day for later occurrences. Month-end
+schedules keep their `month_end_offset`, so the new date must fall on that day.
+Editing returns 404 for an unknown setup and 409 when the setup is deactivated
+or has no pending occurrence.
+
+Each setup is active or deactivated;
 its occurrences are pending, running, completed, failed, cancelled, or skipped.
 Skipping keeps the setup active and moves to the first occurrence after the skipped
 one that is still in the future. A running occurrence cannot be skipped. Recurrence

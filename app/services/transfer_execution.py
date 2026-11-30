@@ -188,6 +188,7 @@ def _load_pending_execution(
                 transfer.status = "cancelled"
                 session.commit()
                 return None
+            transfer.amount = setup.amount
             values = TransferExecution(
                 setup_id=setup.setup_id,
                 user_id=setup.user_id,

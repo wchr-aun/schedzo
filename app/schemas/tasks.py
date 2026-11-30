@@ -1,12 +1,19 @@
 from datetime import datetime as DateTime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from app.domain.transfers import (
     MAX_MONTH_END_OFFSET,
     ScheduleTransferCommand,
     TransferInterval,
     TransferType,
+    UpdateScheduleCommand,
     validate_uk_datetime,
 )
 
@@ -48,6 +55,34 @@ class ScheduleTransferRequest(BaseModel):
             account_id=self.account_id,
             month_end_offset=self.month_end_offset,
         )
+
+
+class UpdateScheduledTransferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    datetime: DateTime | None = Field(
+        default=None,
+        description=(
+            "New future UK local datetime. Replaces the pending occurrence and "
+            "sets the time and day used by later occurrences. Monthly "
+            "month-end schedules must keep the same `month_end_offset` day."
+        ),
+    )
+    amount: int | None = Field(default=None, strict=True, gt=0, le=2**63 - 1)
+
+    @field_validator("datetime")
+    @classmethod
+    def validate_uk_datetime(cls, value: DateTime | None) -> DateTime | None:
+        return None if value is None else validate_uk_datetime(value)
+
+    @model_validator(mode="after")
+    def require_change(self) -> "UpdateScheduledTransferRequest":
+        if self.datetime is None and self.amount is None:
+            raise ValueError("Provide datetime or amount to update")
+        return self
+
+    def to_command(self) -> UpdateScheduleCommand:
+        return UpdateScheduleCommand(scheduled_for=self.datetime, amount=self.amount)
 
 
 class ScheduledTransferResponse(BaseModel):
