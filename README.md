@@ -123,7 +123,7 @@ Disconnect invalidates all sessions for the user.
 | `GET /scheduled-transfers` | Paginated transfer occurrences and their setup status |
 | `POST /schedule-transfer` | Create a recurring schedule |
 | `POST /schedule-transfer/<setup_id>/skip` | Skip the setup's pending occurrence and schedule the next one; returns the new occurrence, or 409 if nothing is pending |
-| `PATCH /schedule-transfer/<setup_id>` | Change an active schedule's `amount` and/or `datetime`; returns its pending occurrence |
+| `PATCH /schedule-transfer/<setup_id>` | Change an active schedule's `amount`, `datetime`, and/or monthly `month_end_offset`; returns its pending occurrence |
 | `DELETE /schedule-transfer/<setup_id>` | Deactivate the setup and cancel its pending occurrence; returns 204 |
 | `POST /logout` | Revoke the current app session; preserves schedules and the Monzo connection; returns 204 |
 | `POST /disconnect` | Deactivate schedules, cancel pending transfers, revoke all app sessions, and disconnect Monzo |
@@ -174,15 +174,23 @@ and `datetime` must fall on that day of its month. For example, `"datetime":
 27 February, 30 March, then 29 April. Responses include `month_end_offset`, which
 is `null` for date-based schedules.
 
-To edit an active schedule, send `amount`, `datetime`, or both to
-`PATCH /schedule-transfer/<setup_id>`. Other fields are rejected. A new amount
-applies to the pending occurrence and later ones; executed occurrences keep
-the amount they sent. A new `datetime` must be in the
-future; it cancels the pending occurrence, creates a replacement with a new
-`transfer_id`, and becomes the time and day for later occurrences. Month-end
-schedules keep their `month_end_offset`, so the new date must fall on that day.
-Editing returns 404 for an unknown setup and 409 when the setup is deactivated
-or has no pending occurrence.
+To edit an active schedule, send any of `amount`, `datetime`, and
+`month_end_offset` to `PATCH /schedule-transfer/<setup_id>`. Other fields are
+rejected. A new amount applies to the pending occurrence and later ones; executed
+occurrences keep the amount they sent. A new `datetime` must be in the future; it
+cancels the pending occurrence, creates a replacement with a new `transfer_id`, and
+becomes the time and day for later occurrences.
+
+`month_end_offset` changes a monthly schedule's repeat rule and returns 422 for
+other intervals. Omit it to keep the current rule, send `null` to repeat on the
+same date each month, or send `0`–`3` to repeat relative to the month's end. The
+new rule is checked against the new `datetime`, or against the pending
+occurrence's date when `datetime` is omitted; if that date does not fit the rule,
+the request returns 422 and you must send a `datetime` on the right day. Changing
+the rule replaces the pending occurrence the same way a `datetime` change does.
+Switching to `null` makes the pending occurrence's day the requested day, clamped
+in shorter months. Editing returns 404 for an unknown setup and 409 when the
+setup is deactivated or has no pending occurrence.
 
 Each setup is active or deactivated;
 its occurrences are pending, running, completed, failed, cancelled, or skipped.
