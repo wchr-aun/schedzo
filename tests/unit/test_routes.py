@@ -127,6 +127,7 @@ def test_schedule_transfer_calls_scheduler_service(monkeypatch, client):
         "setup_status": "active",
         "executed_at": None,
         "status": "pending",
+        "month_end_offset": None,
     }
     assert called["scheduler"] is client.app.state.resources.transfer_jobs
     assert called["session_factory"] is client.app.state.resources.session_factory
@@ -152,6 +153,7 @@ def test_get_scheduled_transfers_calls_scheduler_service(monkeypatch, client):
             "setup_status": "deactivated",
             "status": "failed",
             "executed_at": scheduled_for,
+            "month_end_offset": None,
         },
     )()
     called = {}
@@ -209,6 +211,7 @@ def test_get_scheduled_transfers_calls_scheduler_service(monkeypatch, client):
                 "setup_status": "deactivated",
                 "status": "failed",
                 "executed_at": scheduled_for.isoformat().replace("+00:00", "Z"),
+                "month_end_offset": None,
             }
         ],
         "total": 3,

@@ -269,6 +269,7 @@ def _next_occurrence(setup: ScheduledTransferSetup, previous: datetime) -> datet
             setup.hour,
             setup.minute,
             TransferInterval(setup.interval),
+            setup.month_end_offset,
         ),
         previous,
     )

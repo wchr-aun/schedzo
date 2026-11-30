@@ -37,6 +37,53 @@ def test_non_http_schedule_callers_cannot_bypass_validation(changes):
         replace(command, **changes)
 
 
+@pytest.mark.parametrize(
+    ("interval", "scheduled_for", "offset"),
+    [
+        (TransferInterval.WEEKLY, datetime(2030, 1, 30, 9, tzinfo=timezone.utc), 1),
+        (TransferInterval.MONTHLY, datetime(2030, 1, 29, 9, tzinfo=timezone.utc), 1),
+        (TransferInterval.MONTHLY, datetime(2030, 1, 27, 9, tzinfo=timezone.utc), 4),
+        (TransferInterval.MONTHLY, datetime(2030, 1, 31, 9, tzinfo=timezone.utc), -1),
+        (TransferInterval.MONTHLY, datetime(2030, 1, 30, 9, tzinfo=timezone.utc), True),
+    ],
+)
+def test_month_end_offset_requires_matching_monthly_date(
+    interval, scheduled_for, offset
+):
+    with pytest.raises(InvalidScheduleError):
+        ScheduleTransferCommand(
+            scheduled_for,
+            interval,
+            TransferType.DEPOSIT,
+            100,
+            "pot_a",
+            "acc_a",
+            month_end_offset=offset,
+        )
+
+
+@pytest.mark.parametrize(
+    ("scheduled_for", "offset"),
+    [
+        (datetime(2030, 1, 31, 9, tzinfo=timezone.utc), 0),
+        (datetime(2030, 2, 27, 9, tzinfo=timezone.utc), 1),
+        (datetime(2030, 11, 27, 9, tzinfo=timezone.utc), 3),
+    ],
+)
+def test_month_end_offset_accepts_the_selected_day(scheduled_for, offset):
+    command = ScheduleTransferCommand(
+        scheduled_for,
+        TransferInterval.MONTHLY,
+        TransferType.DEPOSIT,
+        100,
+        "pot_a",
+        "acc_a",
+        month_end_offset=offset,
+    )
+
+    assert command.month_end_offset == offset
+
+
 def test_authentication_contexts_hide_credentials():
     authentication = AuthenticationContext("user", "private-session-token", "session")
     connection = MonzoSession(

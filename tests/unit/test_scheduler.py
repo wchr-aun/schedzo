@@ -83,6 +83,48 @@ def test_monthly_occurrence_handles_other_short_months_and_year_boundaries():
 
 
 @pytest.mark.parametrize(
+    ("offset", "start_day", "expected_days"),
+    [
+        (0, 31, [28, 31, 30, 31, 30]),
+        (1, 30, [27, 30, 29, 30, 29]),
+        (2, 29, [26, 29, 28, 29, 28]),
+        (3, 28, [25, 28, 27, 28, 27]),
+    ],
+)
+def test_month_end_offset_counts_back_from_each_months_last_day(
+    offset, start_day, expected_days
+):
+    setup = Recurrence(
+        date(2030, 1, start_day), 9, 15, TransferInterval.MONTHLY, offset
+    )
+    occurrence = datetime(2030, 1, start_day, 9, 15, tzinfo=UK_TIMEZONE)
+
+    days = []
+    for _ in expected_days:
+        occurrence = _next_occurrence(setup, occurrence).astimezone(UK_TIMEZONE)
+        assert occurrence.time() == datetime(2030, 1, 1, 9, 15).time()
+        days.append(occurrence.day)
+
+    # February to June 2030: 28, 31, 30, 31 and 30 days.
+    assert days == expected_days
+
+
+def test_month_end_offset_handles_leap_years_and_year_boundaries():
+    setup = Recurrence(date(2031, 12, 30), 9, 15, TransferInterval.MONTHLY, 1)
+    december = datetime(2031, 12, 30, 9, 15, tzinfo=UK_TIMEZONE)
+
+    january = _next_occurrence(setup, december)
+    february = _next_occurrence(setup, january)
+
+    assert january.astimezone(UK_TIMEZONE) == datetime(
+        2032, 1, 30, 9, 15, tzinfo=UK_TIMEZONE
+    )
+    assert february.astimezone(UK_TIMEZONE) == datetime(
+        2032, 2, 28, 9, 15, tzinfo=UK_TIMEZONE
+    )
+
+
+@pytest.mark.parametrize(
     ("previous_local", "expected_local", "expected_utc"),
     [
         (

@@ -1,5 +1,6 @@
 """Transfer commands and results independent of API schemas and ORM models."""
 
+import calendar
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,6 +9,7 @@ from enum import StrEnum
 from app.domain.time import UK_TIMEZONE
 
 RESOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
+MAX_MONTH_END_OFFSET = 3
 
 
 class TransferInterval(StrEnum):
@@ -54,6 +56,7 @@ class ScheduleTransferCommand:
     amount: int
     pot_id: str
     account_id: str
+    month_end_offset: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -71,6 +74,27 @@ class ScheduleTransferCommand:
                 or RESOURCE_ID_PATTERN.fullmatch(resource_id) is None
             ):
                 raise InvalidScheduleError("Invalid Monzo resource identifier")
+        if self.month_end_offset is not None:
+            _validate_month_end_offset(
+                self.month_end_offset, self.interval, self.scheduled_for
+            )
+
+
+def _validate_month_end_offset(
+    offset: int, interval: TransferInterval, scheduled_for: datetime
+) -> None:
+    if type(offset) is not int or not 0 <= offset <= MAX_MONTH_END_OFFSET:
+        raise InvalidScheduleError(
+            f"month_end_offset must be between 0 and {MAX_MONTH_END_OFFSET}"
+        )
+    if interval != TransferInterval.MONTHLY:
+        raise InvalidScheduleError("month_end_offset requires a monthly interval")
+    scheduled_date = scheduled_for.date()
+    days_in_month = calendar.monthrange(scheduled_date.year, scheduled_date.month)[1]
+    if days_in_month - scheduled_date.day != offset:
+        raise InvalidScheduleError(
+            "datetime must fall on the day selected by month_end_offset"
+        )
 
 
 def validate_uk_datetime(value: datetime) -> datetime:
@@ -106,6 +130,7 @@ class ScheduledTransferDetails:
     setup_status: str
     status: str
     executed_at: datetime | None
+    month_end_offset: int | None = None
 
 
 @dataclass(frozen=True)

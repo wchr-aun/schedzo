@@ -192,3 +192,55 @@ def test_skipped_status_migration_allows_skipped_and_downgrades_to_cancelled(
         )
         with pytest.raises(sqlite3.IntegrityError):
             db.execute("UPDATE scheduled_transfers SET status = 'skipped'")
+
+
+def test_month_end_offset_migration_keeps_existing_setups_on_their_date(
+    tmp_path, monkeypatch, settings
+):
+    path = tmp_path / "month-end.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{path}")
+    monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", settings.token_encryption_key)
+    monkeypatch.setattr("app.config.ENV_FILE", tmp_path / "missing.env")
+    config = Config("alembic.ini")
+    command.upgrade(config, "0018_skipped_transfer_status")
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO scheduled_transfer_setups (setup_id, user_id, date, hour, minute, interval, type, amount, pot_id, account_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "legacy-setup",
+                "legacy-user",
+                "2030-01-30",
+                9,
+                15,
+                "monthly",
+                "deposit",
+                100,
+                "pot",
+                "account",
+                "active",
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+
+    command.upgrade(config, "head")
+
+    with sqlite3.connect(path) as db:
+        assert (
+            db.execute(
+                "SELECT month_end_offset FROM scheduled_transfer_setups"
+            ).fetchone()
+            == (None,)
+        )
+        for interval, offset in (("monthly", 4), ("weekly", 0)):
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(
+                    "UPDATE scheduled_transfer_setups SET interval = ?, month_end_offset = ?",
+                    (interval, offset),
+                )
+    command.downgrade(config, "0018_skipped_transfer_status")
+    with sqlite3.connect(path) as db:
+        columns = {
+            column[1]
+            for column in db.execute("PRAGMA table_info(scheduled_transfer_setups)")
+        }
+    assert "month_end_offset" not in columns

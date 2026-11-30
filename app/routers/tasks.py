@@ -271,4 +271,5 @@ def _transfer_response(transfer: ScheduledTransferDetails) -> ScheduledTransferR
         setup_status=transfer.setup_status,
         status=transfer.status,
         executed_at=transfer.executed_at,
+        month_end_offset=transfer.month_end_offset,
     )

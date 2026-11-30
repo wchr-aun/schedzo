@@ -44,7 +44,9 @@ SQLAlchemy models or APScheduler jobs.
 
 `domain/recurrence.py` operates on a `Recurrence` value. It preserves UK-local
 schedule times across daylight-saving changes and clamps monthly occurrences to
-short months while retaining the originally requested day.
+short months while retaining the originally requested day. When a setup has a
+`month_end_offset`, monthly occurrences instead count back that many days from
+each month's last day.
 
 `services/scheduler.py` owns APScheduler trigger registration and job removal.
 The `TransferJobs` interface exposes scheduling/removal by occurrence ID and
