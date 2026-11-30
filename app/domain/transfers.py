@@ -81,16 +81,32 @@ class ScheduleTransferCommand:
 class UpdateScheduleCommand:
     scheduled_for: datetime | None = None
     amount: int | None = None
+    # month_end_offset is applied only when change_month_end_offset is true;
+    # None then switches the schedule to the same date each month.
+    month_end_offset: int | None = None
+    change_month_end_offset: bool = False
 
     def __post_init__(self) -> None:
-        if self.scheduled_for is None and self.amount is None:
-            raise InvalidScheduleError("Provide datetime or amount to update")
+        if (
+            self.scheduled_for is None
+            and self.amount is None
+            and not self.change_month_end_offset
+        ):
+            raise InvalidScheduleError(
+                "Provide datetime, amount, or month_end_offset to update"
+            )
         if self.scheduled_for is not None:
             object.__setattr__(
                 self, "scheduled_for", validate_uk_datetime(self.scheduled_for)
             )
         if self.amount is not None:
             _validate_amount(self.amount)
+        if self.month_end_offset is not None:
+            if not self.change_month_end_offset:
+                raise InvalidScheduleError(
+                    "month_end_offset requires change_month_end_offset"
+                )
+            _validate_month_end_offset_range(self.month_end_offset)
 
 
 def _validate_amount(amount: int) -> None:
@@ -101,10 +117,7 @@ def _validate_amount(amount: int) -> None:
 def validate_month_end_offset(
     offset: int, interval: TransferInterval, scheduled_for: datetime
 ) -> None:
-    if type(offset) is not int or not 0 <= offset <= MAX_MONTH_END_OFFSET:
-        raise InvalidScheduleError(
-            f"month_end_offset must be between 0 and {MAX_MONTH_END_OFFSET}"
-        )
+    _validate_month_end_offset_range(offset)
     if interval != TransferInterval.MONTHLY:
         raise InvalidScheduleError("month_end_offset requires a monthly interval")
     scheduled_date = scheduled_for.date()
@@ -112,6 +125,13 @@ def validate_month_end_offset(
     if days_in_month - scheduled_date.day != offset:
         raise InvalidScheduleError(
             "datetime must fall on the day selected by month_end_offset"
+        )
+
+
+def _validate_month_end_offset_range(offset: int) -> None:
+    if type(offset) is not int or not 0 <= offset <= MAX_MONTH_END_OFFSET:
+        raise InvalidScheduleError(
+            f"month_end_offset must be between 0 and {MAX_MONTH_END_OFFSET}"
         )
 
 

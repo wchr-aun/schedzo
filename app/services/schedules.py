@@ -236,7 +236,7 @@ def update_scheduled_transfer(
     *,
     session_token: str | None = None,
 ) -> ScheduledTransferDetails:
-    """Change a setup's amount or datetime and return its pending occurrence."""
+    """Change a setup's amount, datetime, or monthly rule."""
     lock = user_execution_lock(user_id)
     lock.acquire()
     try:
@@ -278,19 +278,37 @@ def _update_scheduled_transfer_locked(
             if setup.status != "active" or not pending:
                 raise NoPendingTransferError
 
+            if (
+                command.change_month_end_offset
+                and setup.interval != TransferInterval.MONTHLY
+            ):
+                raise InvalidScheduleError(
+                    "month_end_offset requires a monthly interval"
+                )
             if command.amount is not None:
                 setup.amount = command.amount
             current = pending[0]
-            if command.scheduled_for is not None:
-                scheduled_at = command.scheduled_for.astimezone(UK_TIMEZONE)
+            month_end_offset = (
+                command.month_end_offset
+                if command.change_month_end_offset
+                else setup.month_end_offset
+            )
+            rule_changed = month_end_offset != setup.month_end_offset
+            if command.scheduled_for is not None or rule_changed:
+                # Without a new datetime, a rule change keeps the pending
+                # occurrence's time, which must then fit the new rule.
+                scheduled_at = (
+                    command.scheduled_for or _as_utc(current.scheduled_for)
+                ).astimezone(UK_TIMEZONE)
                 if scheduled_at <= datetime.now(timezone.utc):
                     raise InvalidScheduleError("datetime must be in the future")
-                if setup.month_end_offset is not None:
+                if month_end_offset is not None:
                     validate_month_end_offset(
-                        setup.month_end_offset,
+                        month_end_offset,
                         TransferInterval(setup.interval),
                         scheduled_at,
                     )
+                setup.month_end_offset = month_end_offset
                 setup.scheduled_date = scheduled_at.date()
                 setup.hour = scheduled_at.hour
                 setup.minute = scheduled_at.minute
@@ -324,11 +342,13 @@ def _update_scheduled_transfer_locked(
         scheduler.remove(transfer_id)
     logger.info(
         "scheduled_transfer_updated setup_id=%s transfer_id=%s amount_changed=%s "
-        "datetime_changed=%s",
+        "datetime_changed=%s rule_changed=%s month_end_offset=%s",
         result.setup_id,
         result.transfer_id,
         command.amount is not None,
         command.scheduled_for is not None,
+        rule_changed,
+        result.month_end_offset,
     )
     return result
 

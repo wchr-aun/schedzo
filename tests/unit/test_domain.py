@@ -93,11 +93,23 @@ def test_month_end_offset_accepts_the_selected_day(scheduled_for, offset):
         {"amount": 0},
         {"scheduled_for": datetime(2030, 1, 1, 9)},
         {"scheduled_for": datetime(2030, 7, 1, 9, tzinfo=timezone.utc)},
+        {"month_end_offset": 1},
+        {"month_end_offset": 4, "change_month_end_offset": True},
+        {"month_end_offset": True, "change_month_end_offset": True},
     ],
 )
 def test_non_http_update_callers_cannot_bypass_validation(changes):
     with pytest.raises(InvalidScheduleError):
         UpdateScheduleCommand(**changes)
+
+
+@pytest.mark.parametrize("offset", [None, 0, 3])
+def test_update_command_accepts_a_rule_change_alone(offset):
+    command = UpdateScheduleCommand(
+        month_end_offset=offset, change_month_end_offset=True
+    )
+
+    assert command.month_end_offset == offset
 
 
 def test_authentication_contexts_hide_credentials():

@@ -1226,3 +1226,175 @@ def test_editing_cancelled_or_unknown_schedule_is_rejected(client, settings):
     assert cancelled.status_code == 409
     assert unknown.status_code == 404
     assert other_user.status_code == 404
+
+
+def _execute_and_list_pending(client, settings, transfer_id):
+    with respx.mock(assert_all_called=True) as monzo_mock:
+        monzo_mock.put("https://api.monzo.com/pots/pot_123/deposit").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        monzo_mock.post("https://api.monzo.com/feed").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        execute_scheduled_transfer(
+            transfer_id,
+            client.app.state.resources.transfer_jobs,
+            client.app.state.resources.session_factory,
+            settings,
+        )
+    return client.get(
+        "/scheduled-transfers?status=pending",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+    ).json()["items"]
+
+
+def test_editing_rule_switches_same_date_schedule_to_month_end(client, settings):
+    _save_credential(client)
+    created = _create_schedule(
+        client, settings, datetime="2030-01-15T09:15:00Z", interval="monthly"
+    )
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={"month_end_offset": 1, "datetime": "2030-01-30T09:15:00Z"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["month_end_offset"] == 1
+    assert body["transfer_id"] != created["transfer_id"]
+    assert client.app.state.resources.scheduler.get_job(created["transfer_id"]) is None
+    with client.app.state.resources.session_factory() as session:
+        old = session.get(ScheduledTransfer, created["transfer_id"])
+        assert old is not None
+        assert old.status == "cancelled"
+    pending = _execute_and_list_pending(client, settings, body["transfer_id"])
+    assert [item["month_end_offset"] for item in pending] == [1]
+    assert datetime.fromisoformat(pending[0]["scheduled_for"]) == datetime(
+        2030, 2, 27, 9, 15, tzinfo=UK_TIMEZONE
+    )
+
+
+def test_editing_rule_to_null_switches_month_end_schedule_to_same_date(
+    client, settings
+):
+    _save_credential(client)
+    created = _create_schedule(
+        client,
+        settings,
+        datetime="2030-01-30T09:15:00Z",
+        interval="monthly",
+        month_end_offset=1,
+    )
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={"month_end_offset": None},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["month_end_offset"] is None
+    assert body["transfer_id"] != created["transfer_id"]
+    assert body["scheduled_for"] == created["scheduled_for"]
+    pending = _execute_and_list_pending(client, settings, body["transfer_id"])
+    assert [item["month_end_offset"] for item in pending] == [None]
+    assert datetime.fromisoformat(pending[0]["scheduled_for"]) == datetime(
+        2030, 2, 28, 9, 15, tzinfo=UK_TIMEZONE
+    )
+
+
+@pytest.mark.parametrize(
+    ("created_on", "status_code"),
+    [("2030-01-30T09:15:00Z", 200), ("2030-01-15T09:15:00Z", 422)],
+)
+def test_editing_rule_without_datetime_requires_pending_date_to_fit(
+    client, settings, created_on, status_code
+):
+    _save_credential(client)
+    created = _create_schedule(
+        client, settings, datetime=created_on, interval="monthly"
+    )
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={"month_end_offset": 1, "amount": 900},
+    )
+
+    assert response.status_code == status_code
+    with client.app.state.resources.session_factory() as session:
+        setup = session.get(ScheduledTransferSetup, created["setup_id"])
+        assert setup is not None
+        if status_code == 200:
+            assert response.json()["transfer_id"] != created["transfer_id"]
+            assert (setup.month_end_offset, setup.amount) == (1, 900)
+        else:
+            assert response.json() == {
+                "detail": "datetime must fall on the day selected by month_end_offset"
+            }
+            assert (setup.month_end_offset, setup.amount) == (None, 500)
+
+
+def test_editing_without_rule_keeps_month_end_rule(client, settings):
+    _save_credential(client)
+    created = _create_schedule(
+        client,
+        settings,
+        datetime="2030-01-30T09:15:00Z",
+        interval="monthly",
+        month_end_offset=1,
+    )
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json={"amount": 900},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["month_end_offset"] == 1
+    assert response.json()["transfer_id"] == created["transfer_id"]
+
+
+@pytest.mark.parametrize(
+    ("interval", "body", "detail"),
+    [
+        (
+            "weekly",
+            {"month_end_offset": 0},
+            "month_end_offset requires a monthly interval",
+        ),
+        (
+            "daily",
+            {"month_end_offset": None},
+            "month_end_offset requires a monthly interval",
+        ),
+        ("monthly", {"month_end_offset": 4}, "less_than_equal"),
+        ("monthly", {"month_end_offset": "1"}, "int_type"),
+    ],
+)
+def test_editing_rule_rejects_invalid_requests(
+    client, settings, interval, body, detail
+):
+    _save_credential(client)
+    created = _create_schedule(client, settings, interval=interval)
+
+    response = client.patch(
+        f"/schedule-transfer/{created['setup_id']}",
+        headers={"Authorization": f"Bearer {_session_token(settings)}"},
+        json=body,
+    )
+
+    assert response.status_code == 422
+    errors = response.json()["detail"]
+    if isinstance(errors, str):
+        assert errors == detail
+    else:
+        assert [error["type"] for error in errors] == [detail]
+    with client.app.state.resources.session_factory() as session:
+        transfer = session.get(ScheduledTransfer, created["transfer_id"])
+        assert transfer is not None
+        assert transfer.status == "pending"
