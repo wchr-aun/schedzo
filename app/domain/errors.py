@@ -25,5 +25,9 @@ class MonzoDisconnectPendingError(Exception):
     """Provider revocation must complete before a new login is saved."""
 
 
+class OAuthLoginConflictError(Exception):
+    """A concurrent connection change superseded the OAuth login token."""
+
+
 class AppSessionQuotaError(Exception):
     """Persistent session issuance or refresh budget exceeded."""

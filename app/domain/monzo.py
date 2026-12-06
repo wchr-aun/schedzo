@@ -1,6 +1,8 @@
 """Validated Monzo payloads and resource results shared by application callers."""
 
-from pydantic import BaseModel, ConfigDict, Field
+from datetime import datetime, timezone
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 
 class MonzoTokenResponse(BaseModel):
@@ -77,3 +79,102 @@ class PotsResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     pots: list[Pot]
+
+
+class MonzoWebhook(BaseModel):
+    """Webhook registration returned by Monzo; its URL carries a secret."""
+
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    id: str = Field(min_length=1)
+    account_id: str = Field(min_length=1)
+    url: str = Field(repr=False)
+
+
+class MonzoWebhookResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    webhook: MonzoWebhook
+
+
+class MonzoWebhooksResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    webhooks: list[MonzoWebhook]
+
+
+class MonzoTransactionCounterparty(BaseModel):
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    name: str | None = Field(default=None, repr=False)
+
+
+class MonzoTransaction(BaseModel):
+    """Fields of a Monzo transaction used to recognise incoming payments."""
+
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    id: str = Field(min_length=1)
+    account_id: str = Field(min_length=1)
+    amount: int = Field(strict=True)
+    currency: str = Field(min_length=1)
+    # When Monzo created the transaction, normalised to UTC.
+    created: AwareDatetime
+    description: str = Field(default="", repr=False)
+    notes: str = Field(default="", repr=False)
+    scheme: str = ""
+    is_load: bool = False
+    decline_reason: str | None = None
+    counterparty: MonzoTransactionCounterparty | None = Field(default=None, repr=False)
+    metadata: dict[str, object] = Field(default_factory=dict, repr=False)
+
+    @field_validator("description", "notes", "scheme", mode="before")
+    @classmethod
+    def _null_text_is_empty(cls, value: object) -> object:
+        return "" if value is None else value
+
+    @field_validator("is_load", mode="before")
+    @classmethod
+    def _null_flag_is_false(cls, value: object) -> object:
+        return False if value is None else value
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def _null_metadata_is_empty(cls, value: object) -> object:
+        return {} if value is None else value
+
+    @field_validator("created")
+    @classmethod
+    def _created_in_utc(cls, value: datetime) -> datetime:
+        return value.astimezone(timezone.utc)
+
+
+class MonzoTransactionNotice(BaseModel):
+    """A webhook's transaction summary; unsigned, so only used to pre-filter.
+
+    Only the identifiers are required: the authoritative transaction fetched from
+    Monzo decides whether rules run, so a field Monzo omits here never drops a
+    payment.
+    """
+
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    id: str = Field(min_length=1)
+    account_id: str = Field(min_length=1)
+    amount: int | None = Field(default=None, strict=True)
+    currency: str | None = None
+    scheme: str | None = None
+    is_load: bool | None = None
+    decline_reason: str | None = None
+    metadata: dict[str, object] = Field(default_factory=dict, repr=False)
+
+    @field_validator("metadata", mode="before")
+    @classmethod
+    def _null_metadata_is_empty(cls, value: object) -> object:
+        return {} if value is None else value
+
+
+class MonzoTransactionResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
+    transaction: MonzoTransaction

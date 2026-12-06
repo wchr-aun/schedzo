@@ -15,6 +15,9 @@ from app.domain.monzo import (
     BalanceResponse,
     MonzoAccountsResponse,
     MonzoTokenResponse,
+    MonzoTransactionResponse,
+    MonzoWebhookResponse,
+    MonzoWebhooksResponse,
     PotsResponse,
 )
 from app.domain.monzo_errors import (
@@ -28,6 +31,12 @@ from app.observability import get_logger, monzo_error_details
 
 MONZO_API_URL = "https://api.monzo.com"
 logger = get_logger(__name__)
+# Resource identifiers embedded in endpoint paths are masked in request logs.
+_MASKED_ENDPOINTS = (
+    (re.compile(r"^(/pots/)[^/]+(/(?:deposit|withdraw))$"), r"\1{id}\2"),
+    (re.compile(r"^(/webhooks/)[^/]+$"), r"\1{id}"),
+    (re.compile(r"^(/transactions/)[^/]+$"), r"\1{id}"),
+)
 
 
 def _validate_resource_id(value: str) -> None:
@@ -73,6 +82,25 @@ class MonzoClient:
         )
         response.raise_for_status()
         return MonzoTokenResponse.model_validate(response.json())
+
+    async def is_access_token_active(
+        self, access_token: str, expected_user_id: str
+    ) -> bool:
+        """Check with Monzo /ping/whoami whether an access token is still accepted."""
+        response = await self._get("/ping/whoami", access_token)
+        if response.status_code == 401:
+            return False
+        if not response.is_success and response.status_code < 400:
+            raise ValueError("Unexpected whoami response status")
+        response.raise_for_status()
+        payload = response.json()
+        if (
+            not isinstance(payload, dict)
+            or payload.get("authenticated") is not True
+            or payload.get("user_id") != expected_user_id
+        ):
+            raise ValueError("Invalid whoami response")
+        return True
 
     async def _accounts_response(
         self, access_token: str, account_type: str | None = None
@@ -195,9 +223,16 @@ class MonzoClient:
             headers={"Authorization": f"Bearer {access_token}"},
         )
 
+    async def _delete(self, path: str, access_token: str) -> httpx.Response:
+        return await self._request(
+            "DELETE",
+            path,
+            f"{MONZO_API_URL}{path}",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+
     async def _request(self, method: str, path: str, url: str, **kwargs) -> httpx.Response:
-        # Mask resource identifiers embedded in transfer endpoints.
-        endpoint = re.sub(r"(/pots/)[^/]+(/(?:deposit|withdraw))", r"\1{id}\2", path)
+        endpoint = _masked_endpoint(path)
         started_at = monotonic()
         logger.info("monzo_request_started method=%s endpoint=%s", method, endpoint)
         try:
@@ -245,6 +280,46 @@ class MonzoClient:
             self._pots_response(access_token, current_account_id), PotsResponse, "pots"
         )
 
+    async def register_webhook(
+        self, access_token: str, account_id: str, url: str
+    ) -> MonzoWebhookResponse:
+        """Register a webhook; the URL embeds a secret and is never logged."""
+        _validate_resource_id(account_id)
+        return await self._resource(
+            self._post(
+                "/webhooks", access_token, data={"account_id": account_id, "url": url}
+            ),
+            MonzoWebhookResponse,
+            "register_webhook",
+        )
+
+    async def list_webhooks(
+        self, access_token: str, account_id: str
+    ) -> MonzoWebhooksResponse:
+        _validate_resource_id(account_id)
+        return await self._resource(
+            self._get("/webhooks", access_token, params={"account_id": account_id}),
+            MonzoWebhooksResponse,
+            "list_webhooks",
+        )
+
+    async def delete_webhook(self, access_token: str, webhook_id: str) -> None:
+        _validate_resource_id(webhook_id)
+        await self._checked_response(
+            self._delete(f"/webhooks/{quote(webhook_id, safe='')}", access_token),
+            "delete_webhook",
+        )
+
+    async def get_transaction(
+        self, access_token: str, transaction_id: str
+    ) -> MonzoTransactionResponse:
+        _validate_resource_id(transaction_id)
+        return await self._resource(
+            self._get(f"/transactions/{quote(transaction_id, safe='')}", access_token),
+            MonzoTransactionResponse,
+            "get_transaction",
+        )
+
     async def get_balances(
         self, access_token: str, account_ids: list[str]
     ) -> list[BalanceResponse | None]:
@@ -268,35 +343,7 @@ class MonzoClient:
     async def _resource[T: BaseModel](
         self, request: Awaitable[httpx.Response], schema: type[T], operation: str
     ) -> T:
-        try:
-            response = await request
-        except httpx.RequestError:
-            logger.error(
-                "monzo_request_failed operation=%s reason=monzo_unreachable", operation
-            )
-            raise MonzoUnavailableError("Monzo API is unreachable") from None
-        if response.is_error:
-            error_code, error_message = monzo_error_details(response)
-            logger.warning(
-                "monzo_request_failed operation=%s upstream_status=%d monzo_code=%r monzo_message=%r",
-                operation,
-                response.status_code,
-                error_code,
-                error_message,
-            )
-            approval_required = False
-            if response.status_code == 403:
-                try:
-                    payload = response.json()
-                    approval_required = (
-                        isinstance(payload, dict)
-                        and payload.get("code") == "forbidden.insufficient_permissions"
-                    )
-                except ValueError, TypeError:
-                    pass
-            raise MonzoRequestError(
-                response.status_code, approval_required=approval_required
-            )
+        response = await self._checked_response(request, operation)
         try:
             return schema.model_validate(response.json())
         except ValidationError as exc:
@@ -321,6 +368,54 @@ class MonzoClient:
             raise MonzoInvalidResponseError(
                 "Monzo returned an invalid response"
             ) from None
+
+    async def _checked_response(
+        self, request: Awaitable[httpx.Response], operation: str
+    ) -> httpx.Response:
+        """Await a provider request and translate failures into sanitized errors."""
+        try:
+            response = await request
+        except httpx.RequestError:
+            logger.error(
+                "monzo_request_failed operation=%s reason=monzo_unreachable", operation
+            )
+            raise MonzoUnavailableError("Monzo API is unreachable") from None
+        if not response.is_success:
+            error_code, error_message = monzo_error_details(response)
+            logger.warning(
+                "monzo_request_failed operation=%s upstream_status=%d monzo_code=%r monzo_message=%r",
+                operation,
+                response.status_code,
+                error_code,
+                error_message,
+            )
+            raise MonzoRequestError(
+                response.status_code,
+                approval_required=is_monzo_approval_required(response),
+            )
+        return response
+
+
+def is_monzo_approval_required(response: httpx.Response) -> bool:
+    """Return True when Monzo rejects a request pending in-app SCA approval."""
+    if response.status_code != 403:
+        return False
+    try:
+        payload = response.json()
+    except ValueError, TypeError:
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("code") == "forbidden.insufficient_permissions"
+    )
+
+
+def _masked_endpoint(path: str) -> str:
+    for pattern, replacement in _MASKED_ENDPOINTS:
+        masked, count = pattern.subn(replacement, path)
+        if count:
+            return masked
+    return path
 
 
 @asynccontextmanager

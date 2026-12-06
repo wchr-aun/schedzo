@@ -24,6 +24,7 @@ class Settings:
     bff_api_key: str = field(default="", repr=False)
     jwt_expiration_seconds: int = 900
     environment: str = "development"
+    monzo_webhook_base_url: str = ""
 
     otel_enabled: bool = False
     otel_service_name: str = "schedzo"
@@ -51,7 +52,16 @@ class Settings:
             token_encryption_key=os.getenv("TOKEN_ENCRYPTION_KEY", ""),
             bff_api_key=os.getenv("BFF_API_KEY", ""),
             jwt_expiration_seconds=int(os.getenv("JWT_EXPIRATION_SECONDS", "900")),
+            monzo_webhook_base_url=os.getenv("MONZO_WEBHOOK_BASE_URL", ""),
         )
+
+
+def webhook_base_url(settings: Settings) -> str:
+    """Return the public origin Monzo uses to deliver webhook events."""
+    if settings.monzo_webhook_base_url:
+        return settings.monzo_webhook_base_url.rstrip("/")
+    parsed = urlparse(settings.monzo_redirect_uri)
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def validate_settings(settings: Settings) -> None:
@@ -70,9 +80,13 @@ def validate_settings(settings: Settings) -> None:
         raise RuntimeError("JWT_EXPIRATION_SECONDS must be between 1 and 3600")
     if settings.environment not in {"development", "production"}:
         raise RuntimeError("APP_ENV must be development or production")
+    if settings.monzo_webhook_base_url:
+        _validate_webhook_base_url(settings.monzo_webhook_base_url)
     if settings.environment == "production":
         if urlparse(settings.monzo_redirect_uri).scheme != "https":
             raise RuntimeError("MONZO_REDIRECT_URI must use HTTPS in production")
+        if urlparse(webhook_base_url(settings)).scheme != "https":
+            raise RuntimeError("MONZO_WEBHOOK_BASE_URL must use HTTPS in production")
         if settings.jwt_secret_key.startswith(("replace-", "your-", "test-")):
             raise RuntimeError(
                 "Production secrets must not be placeholders or test credentials"
@@ -131,3 +145,29 @@ def validate_settings(settings: Settings) -> None:
             raise RuntimeError("OTEL_TRACE_SAMPLE_RATIO must be between 0 and 1")
         if not settings.otel_service_name or len(settings.otel_service_name) > 128:
             raise RuntimeError("OTEL_SERVICE_NAME must contain 1 to 128 characters")
+
+
+def _validate_webhook_base_url(value: str) -> None:
+    try:
+        url = urlparse(value)
+        _ = url.port  # Raises ValueError for a malformed or out-of-range port.
+    except ValueError:
+        url = None
+    if (
+        url is None
+        or url.scheme not in {"http", "https"}
+        or not url.hostname
+        or url.username
+        or url.password
+        or url.path not in {"", "/"}
+        or url.params
+        or url.query
+        or url.fragment
+        or "?" in value
+        or "#" in value
+        or any(ord(char) <= 32 or ord(char) == 127 for char in value)
+    ):
+        raise RuntimeError(
+            "MONZO_WEBHOOK_BASE_URL must be an HTTP(S) origin without credentials, "
+            "path, query, or fragment"
+        )
