@@ -9,7 +9,7 @@ from app.config import Settings
 from app.http import register_exception_handlers, register_http_middleware
 from app.lifespan import build_lifespan
 from app.observability import configure_logging
-from app.routers import health, monzo, resources, tasks
+from app.routers import health, monzo, payment_triggers, resources, tasks
 from app.telemetry import Telemetry, create_telemetry
 from app.telemetry.http import RequestCorrelationMiddleware
 
@@ -36,6 +36,7 @@ def create_app(
     application.include_router(tasks.router)
     application.include_router(monzo.router)
     application.include_router(resources.router)
+    application.include_router(payment_triggers.router)
     if settings.otel_enabled:
         application.add_middleware(
             RequestCorrelationMiddleware, application=application

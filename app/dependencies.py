@@ -24,6 +24,7 @@ from app.services.authorization import authenticate_session
 from app.services.monzo import MonzoClient
 from app.services.monzo_credentials import resolve_monzo_access_token
 from app.services.oauth import OAuthService
+from app.services.payment_triggers import PaymentTriggerService
 from app.services.resources import ResourceService
 from app.telemetry.logs import bind_authenticated_user
 
@@ -69,6 +70,14 @@ def get_oauth_service(
     settings: Settings = Depends(get_settings),
 ) -> OAuthService:
     return OAuthService(client, session_factory, settings)
+
+
+def get_payment_trigger_service(
+    client: MonzoClient = Depends(_get_monzo_client),
+    session_factory: SessionFactory = Depends(get_session_factory),
+    settings: Settings = Depends(get_settings),
+) -> PaymentTriggerService:
+    return PaymentTriggerService(client, session_factory, settings)
 
 
 def get_oauth_start_rate_limiter(

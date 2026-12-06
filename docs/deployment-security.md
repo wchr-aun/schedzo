@@ -35,6 +35,12 @@ do not establish that an arbitrary secret is strong; generate independent random
 keys as described in the [README](../README.md#local-setup).
 Configure hostname routing at the reverse proxy. API docs/schema
 remain available in production. OAuth and refresh do not require a BFF key.
+`POST /monzo-webhook` is also exempt so Monzo can deliver payment-trigger events;
+it must be reachable from the internet at `MONZO_WEBHOOK_BASE_URL` (or the
+redirect URI's origin), which production requires to use HTTPS. Its secret is a
+query parameter, so keep proxy and monitoring logs free of query strings. Only
+the exact path is exempt; `/monzo-webhook/` returns 404 instead of redirecting,
+so the secret is never echoed in a `Location` header.
 
 Review [deploy/monzo-scheduler.service](../deploy/monzo-scheduler.service) and
 [deploy/nginx.conf](../deploy/nginx.conf) as server templates. Provision Python

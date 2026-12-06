@@ -1,15 +1,10 @@
 """HTTP adapters for authenticated Monzo resource workflows."""
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, Query, Response
 
 from app.dependencies import get_resource_service, monzo_access_token
-from app.domain.monzo_errors import (
-    MonzoError,
-    MonzoInvalidResponseError,
-    MonzoRequestError,
-    MonzoUnavailableError,
-)
+from app.domain.monzo_errors import MonzoError
+from app.routers.provider_errors import monzo_error_response
 from app.schemas.monzo import (
     AccountsWithBalancesResponse,
     BalanceResponse,
@@ -29,7 +24,7 @@ async def accounts_with_balances(
     try:
         return await service.accounts_with_balances(access_token, account_type)
     except MonzoError as exc:
-        return _resource_error_response(exc)
+        return monzo_error_response(exc)
 
 
 @router.get("/balance", response_model=BalanceResponse)
@@ -41,7 +36,7 @@ async def balance(
     try:
         return await service.balance(access_token, account_id)
     except MonzoError as exc:
-        return _resource_error_response(exc)
+        return monzo_error_response(exc)
 
 
 @router.get("/pots", response_model=PotsResponse)
@@ -55,30 +50,4 @@ async def pots(
     try:
         return await service.pots(access_token, current_account_id)
     except MonzoError as exc:
-        return _resource_error_response(exc)
-
-
-def _resource_error_response(error: MonzoError) -> Response:
-    if isinstance(error, MonzoUnavailableError):
-        raise HTTPException(
-            status_code=503, detail="Monzo API is unreachable"
-        ) from None
-    if isinstance(error, MonzoInvalidResponseError):
-        raise HTTPException(
-            status_code=502, detail="Monzo returned an invalid response"
-        ) from None
-    if isinstance(error, MonzoRequestError):
-        if error.approval_required:
-            return JSONResponse(
-                {
-                    "detail": {
-                        "code": "monzo_approval_required",
-                        "message": "You have not yet allowed access to your data. Please allow access to your data in the Monzo app.",
-                    }
-                },
-                status_code=403,
-            )
-        return JSONResponse(
-            {"detail": "Monzo request failed"}, status_code=error.status_code
-        )
-    raise error
+        return monzo_error_response(exc)

@@ -29,6 +29,7 @@ from app.domain.transfers import (
 )
 from app.observability import get_logger
 from app.services.authorization import decode_user_id
+from app.services.payment_triggers import deactivate_user_payment_triggers
 from app.services.transfer_execution import next_future_occurrence
 from app.services.user_locks import user_execution_lock
 
@@ -519,7 +520,7 @@ def disconnect_user_schedules(
     session_token: str,
     settings: Settings,
 ) -> int:
-    """Revoke sessions and deactivate schedules while preparing to disconnect."""
+    """Revoke sessions and deactivate schedules and payment triggers before disconnecting."""
     lock = user_execution_lock(user_id)
     lock.acquire()
     try:
@@ -556,6 +557,7 @@ def _disconnect_user_schedules_locked(
             for transfer in pending:
                 transfer.status = "cancelled"
                 transfer_ids.append(transfer.transfer_id)
+        deactivate_user_payment_triggers(session, user_id)
         credential = session.get(MonzoCredential, user_id)
         if credential is not None:
             credential.session_version = (credential.session_version or 0) + 1

@@ -14,7 +14,11 @@ from app.dependencies import (
     get_session_factory,
     get_settings,
 )
-from app.domain.errors import AppSessionQuotaError, MonzoDisconnectPendingError
+from app.domain.errors import (
+    AppSessionQuotaError,
+    MonzoDisconnectPendingError,
+    OAuthLoginConflictError,
+)
 from app.domain.sessions import AppTokenPair
 from app.observability import monzo_error_details
 from app.rate_limit import RequestRateLimiter
@@ -120,8 +124,11 @@ async def monzo_callback(
             error_code,
             error_message,
         )
+        upstream_status = (
+            exc.response.status_code if exc.response.status_code >= 400 else 502
+        )
         raise HTTPException(
-            status_code=exc.response.status_code, detail="Monzo token exchange failed"
+            status_code=upstream_status, detail="Monzo token exchange failed"
         ) from exc
     except httpx.RequestError as exc:
         logger.error(
@@ -137,6 +144,11 @@ async def monzo_callback(
         raise HTTPException(
             status_code=409,
             detail="Monzo disconnection is pending; retry login after revocation completes",
+        ) from None
+    except OAuthLoginConflictError:
+        raise HTTPException(
+            status_code=409,
+            detail="Monzo connection changed during login; retry login",
         ) from None
     except AppSessionQuotaError:
         raise HTTPException(

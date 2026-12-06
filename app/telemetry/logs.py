@@ -50,6 +50,37 @@ EVENTS = frozenset(
         "scheduled_transfer_updated",
         "app_session_logged_out",
         "endpoint_entered",
+        "payment_trigger_created",
+        "payment_trigger_updated",
+        "payment_trigger_deactivated",
+        "payment_trigger_webhook_registered",
+        "payment_trigger_webhook_registration_failed",
+        "payment_trigger_orphaned_webhooks_removed",
+        "payment_trigger_orphaned_webhook_cleanup_failed",
+        "payment_trigger_webhook_compensation_failed",
+        "payment_trigger_webhook_removed",
+        "payment_trigger_webhook_removal_failed",
+        "payment_trigger_webhooks_deleted",
+        "payment_trigger_webhook_rejected",
+        "payment_trigger_webhook_ignored",
+        "payment_trigger_webhook_failed",
+        "payment_trigger_webhook_processed",
+        "payment_trigger_duplicate_ignored",
+        "payment_trigger_deposit_completed",
+        "payment_trigger_deposit_rejected",
+        "payment_trigger_deposit_failed",
+        "payment_trigger_storage_failed",
+        "payment_trigger_feed_rejected",
+        "payment_trigger_feed_failed",
+        "payment_trigger_create_rejected",
+        "payment_trigger_pending_webhook_reconciled",
+        "payment_trigger_execution_resumed",
+        "payment_trigger_deposit_pending",
+        "payment_trigger_recovery_failed",
+        "payment_trigger_recovery_deferred",
+        "payment_trigger_executions_marked_unknown",
+        "payment_trigger_execution_recovery_started",
+        "monzo_disconnection_webhook_cleanup_incomplete",
     }
 )
 
@@ -69,6 +100,17 @@ REASONS = frozenset(
         "session_storage_unavailable",
         "invalid_or_expired_refresh_token",
         "invalid_json",
+        "invalid_token",
+        "account_mismatch",
+        "unsupported_event",
+        "invalid_payload",
+        "not_incoming_payment",
+        "no_active_rules",
+        "unverified_transaction",
+        "webhook_inactive",
+        "pot_unavailable",
+        "credentials_unavailable",
+        "webhook_path_variant",
     }
 )
 
@@ -85,6 +127,7 @@ LOGGER_NAMES = frozenset(
         "schedzo.app.services.monzo",
         "schedzo.app.services.transfer_execution",
         "schedzo.app.services.schedules",
+        "schedzo.app.services.payment_triggers",
         "schedzo.app.services.sessions",
         "schedzo.app.routers.resources",
     }
@@ -135,6 +178,7 @@ class EventLogHandler(LoggingHandler):
                                 "duration_ms",
                                 "count",
                                 "cancelled_count",
+                                "triggered",
                             }
                             and type(value) is int
                             and 0 <= value < 10**10

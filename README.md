@@ -1,7 +1,8 @@
 # Schedzo
 
 A Python 3.14+ FastAPI service for connecting to Monzo and scheduling recurring
-savings-pot deposits and withdrawals. It uses SQLite, SQLAlchemy, Alembic, and
+savings-pot deposits and withdrawals, or depositing into a pot when a payment
+arrives. It uses SQLite, SQLAlchemy, Alembic, and
 APScheduler. Run one application worker: the scheduler, user locks, request
 limits, and refresh retry cache are process-local.
 
@@ -65,6 +66,7 @@ environment variables take precedence.
 | `BFF_API_KEY` | Random secret of at least 32 bytes shared only by the API and Next.js BFF; required at startup |
 | `JWT_EXPIRATION_SECONDS` | Access-token lifetime, 1–3600 seconds; defaults to 900 |
 | `APP_ENV` | `development` (default) or `production` |
+| `MONZO_WEBHOOK_BASE_URL` | Public origin Monzo posts payment-trigger webhooks to, without a path; defaults to the origin of `MONZO_REDIRECT_URI` and must use HTTPS in production |
 
 The app does not create its schema at startup. Always run Alembic with the same
 database URL and encryption key as the application. Losing the encryption key
@@ -73,9 +75,11 @@ those credentials.
 
 The Next.js BFF must send `X-BFF-API-Key` on requests to this API. Configure the
 same randomly generated value as `BFF_API_KEY` on both servers and keep it out of
-browser code. `/health`, API documentation, and `/monzo-callback` are exempt so
-health checks, documentation, and Monzo's direct OAuth redirect continue to
-work. This authenticates the BFF to the API; normal user authentication still
+browser code. `/health`, API documentation, `/monzo-callback`, and
+`/monzo-webhook` are exempt so health checks, documentation, Monzo's direct OAuth
+redirect, and Monzo's webhook deliveries continue to work. Only the exact
+`/monzo-webhook` path is exempt; variants such as `/monzo-webhook/` return 404
+rather than a redirect that would echo the webhook secret. This authenticates the BFF to the API; normal user authentication still
 uses application bearer tokens.
 
 ## Authentication and sessions
@@ -125,8 +129,13 @@ Disconnect invalidates all sessions for the user.
 | `POST /schedule-transfer/<setup_id>/skip` | Skip the setup's pending occurrence and schedule the next one; returns the new occurrence, or 409 if nothing is pending |
 | `PATCH /schedule-transfer/<setup_id>` | Change an active schedule's `amount`, `datetime`, and/or monthly `month_end_offset`; returns its pending occurrence |
 | `DELETE /schedule-transfer/<setup_id>` | Deactivate the setup and cancel its pending occurrence; returns 204 |
+| `GET /payment-triggers` | Paginated payment-trigger rules; active only by default |
+| `POST /payment-triggers` | Create a rule that deposits into an open pot of the account when a payment arrives; returns 201 |
+| `PATCH /payment-triggers/<rule_id>` | Change an active rule's deposit amount, `match_text`, or `min_payment_amount` |
+| `DELETE /payment-triggers/<rule_id>` | Deactivate the rule; returns 204 even when Monzo is unavailable |
+| `GET /payment-triggers/executions` | Paginated deposits made by payment triggers |
 | `POST /logout` | Revoke the current app session; preserves schedules and the Monzo connection; returns 204 |
-| `POST /disconnect` | Deactivate schedules, cancel pending transfers, revoke all app sessions, and disconnect Monzo |
+| `POST /disconnect` | Deactivate schedules and payment triggers, cancel pending transfers, remove Monzo webhooks, revoke all app sessions, and disconnect Monzo |
 
 Transfer history returns `items`, `total`, `limit`, and `offset`. The default
 limit is 50 (maximum 100); offset defaults to 0. Filter by `account_id`, `pot_id`,
@@ -202,6 +211,101 @@ restored, with overdue work scheduled immediately. After execution, the next
 occurrence skips elapsed intervals rather than replaying every missed interval.
 The service refreshes expired Monzo access tokens when possible.
 
+## Payment triggers
+
+A payment trigger deposits into a pot when money arrives in an account. Create
+one with `POST /payment-triggers`:
+
+```json
+{
+  "account_id": "acc_123",
+  "pot_id": "pot_123",
+  "amount_type": "percentage",
+  "percentage": 10,
+  "match_text": "ACME",
+  "min_payment_amount": 50000
+}
+```
+
+`amount_type` is `fixed`, with a positive `amount` in pence, or `percentage`,
+with an integer `percentage` from 1 to 100 of the incoming payment, rounded down
+to whole pence. `match_text` is optional; when set, the sender's name or payment
+reference must contain it, ignoring case. Surrounding whitespace is trimmed and
+blank text is rejected. `min_payment_amount` optionally ignores smaller
+payments. `pot_id` must be an open (not deleted) pot of `account_id`; otherwise
+creation returns 422 without registering a webhook. Rules return `rule_id`, `account_id`, `pot_id`, `amount_type`,
+`amount`, `percentage`, `match_text`, `min_payment_amount`, `status` (`active` or
+`deactivated`), `created_at`, and `updated_at`.
+
+Incoming payments are positive GBP transactions received through Faster
+Payments (`faster_payments`, `payport_faster_payments`, `fps`), Bacs, CHAPS,
+SEPA, or Monzo-to-Monzo (`p2p_payment`) that are not declined, top-ups, or pot
+transfers. Card refunds, interest, loan payouts, unknown schemes, and other
+currencies are ignored, so a trigger's own deposit never triggers another. A rule
+acts only on payments Monzo created at or after the rule's `created_at`, so a
+replayed event never runs a rule added since. Every matching rule deposits, in
+the order the rules were created. Each rule deposits at most once per
+transaction, even when Monzo delivers an event more than once.
+
+A deposit is recorded as `running` before it is sent. If Monzo cannot be reached,
+times out, or returns an unexpected redirect, pending in-app approval (`403`
+`forbidden.insufficient_permissions`), 408, 429, or 5xx, it stays `running`, the
+webhook returns 503, and Monzo's retry — or the periodic background recovery job
+(which runs every minute, picks up items once they are at least 30 seconds old,
+and retries for up to 24 hours) — resumes it with the same amount and
+deduplication ID, even if the rule was edited meanwhile; deposits already
+completed for that payment are not repeated. If transaction verification itself
+fails retryably (for example while Monzo in-app approval is pending), the
+candidate transaction ID is also retained for the same background recovery job
+so payments are not missed if Monzo exhausts its five webhook retries first. A
+rejected access token is refreshed once and the request retried; if renewal
+cannot obtain a working token or the retry still returns 401 (for example during
+a concurrent OAuth login), the execution likewise stays `running` and returns
+503. Other Monzo rejections on a first attempt mark the deposit `failed` and are
+not retried. If a rule is deactivated, the user disconnects, the 24-hour
+recovery window expires, or a resumed attempt is rejected after an earlier
+ambiguous failure, the execution is recorded as `unknown` (with `executed_at`
+unset) without sending a failure notification. Each confirmed `completed` or
+`failed` deposit is posted to the Monzo feed.
+
+The first rule for an account registers a Monzo webhook at
+`<MONZO_WEBHOOK_BASE_URL>/monzo-webhook?token=<secret>`; later rules for that
+account reuse it. Only a hash of the secret is stored. Deleting the account's
+last rule marks the webhook for removal and then deletes it from Monzo. If Monzo
+cannot confirm the removal, the webhook stays marked (`delete_pending`): its
+events are rejected, and the account's next rule first checks Monzo, deleting
+and replacing the old webhook (or reusing it if Monzo definitively refuses to
+delete it with a non-approval 4xx; an approval-required `403` leaves it
+`delete_pending` and returns `monzo_approval_required` to the caller). Monzo
+does not sign webhooks, so the service also fetches each candidate transaction
+from Monzo before depositing. `POST /monzo-webhook` returns 200 with
+`{"status": "processed" | "ignored", "triggered": <deposits completed or failed>}`,
+401 for an unknown token or a webhook marked for removal, 403 for an event from
+another account, and 503 for temporary failures and unresolved deposits so that
+Monzo retries.
+
+To edit an active rule, send any of `amount_type`, `amount`, `percentage`,
+`match_text`, and `min_payment_amount` to `PATCH /payment-triggers/<rule_id>`.
+Without `amount_type`, `amount` or `percentage` must match the rule's current
+type. Send `null` for `match_text` or `min_payment_amount` to remove that
+condition. Editing returns 404 for an unknown rule and 409 for a deactivated one.
+`DELETE` needs only a valid app session, not a working Monzo connection. It
+returns 404 for an unknown rule and 204 otherwise, including when the rule is
+already deactivated or its webhook could not yet be removed.
+
+Rule lists accept comma-separated `status` values (`active`, `deactivated`),
+`account_id`, `pot_id`, `limit`, and `offset`. Execution history returns
+`execution_id`, `rule_id`, `account_id`, `pot_id`, `monzo_transaction_id`,
+`incoming_amount`, `deposit_amount`, `status` (`running`, `completed`, `failed`,
+or `unknown`), `created_at`, and `executed_at`, newest first. Filter it by
+`rule_id`, `account_id`, `pot_id`, or `status`; all statuses are included by
+default.
+Disconnecting deactivates all rules and deletes their webhooks from Monzo. If
+Monzo refuses a deletion (4xx refusal, repeated 401 after renewal, or a revoked
+grant), disconnection still completes, but that webhook stays tracked as pending
+removal, its events are rejected, and it is cleaned up when the user reconnects
+and creates a rule on that account. Reconnecting does not reactivate rules.
+
 ## Limits, storage, and logging
 
 The app applies these limits:
@@ -211,6 +315,8 @@ The app applies these limits:
   Capacity, size, and timeout failures return 503, 413, and 408 respectively.
 - 50 active schedules per user and 100 schedule creations per rolling day;
   cancelling a setup does not remove it from the creation budget.
+- 50 active payment triggers per user and 100 payment-trigger creations per
+  rolling day.
 - Session issuance and refresh budgets of 20 app sessions per rolling day and
   60 refresh rotations per rolling hour, enforced using stored authentication records.
 
@@ -218,7 +324,8 @@ Monzo access and refresh tokens are encrypted with Fernet; app refresh tokens ar
 stored as hashes. Maintenance runs at startup and hourly, deleting expired app
 sessions, sessions revoked for at least a day, their used-token hashes, and expired
 OAuth state records. Used-token hashes for live sessions accumulate for reuse
-detection. Schedule definitions and transfer history are retained indefinitely.
+detection. Schedule definitions, payment-trigger rules, and transfer and
+payment-trigger history are retained indefinitely.
 Protect the database, exports, and backups as financial data.
 
 Application logs go to standard error and omit query strings and authentication

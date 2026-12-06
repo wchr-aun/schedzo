@@ -287,3 +287,80 @@ def test_transfer_amount_migration_backfills_executed_history(
         ).fetchall()
     assert rows == [("completed", 100), ("pending", None)]
     command.downgrade(config, "0019_month_end_offset")
+
+
+def test_payment_trigger_migration_creates_constrained_tables_and_downgrades(
+    tmp_path, monkeypatch, settings
+):
+    path = tmp_path / "payment-triggers.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{path}")
+    monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", settings.token_encryption_key)
+    monkeypatch.setattr("app.config.ENV_FILE", tmp_path / "missing.env")
+    config = Config("alembic.ini")
+    command.upgrade(config, "0020_transfer_amount")
+    now = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "INSERT INTO monzo_credentials (user_id, access_token_ciphertext, token_type, expires_at, updated_at, session_version) VALUES ('user', '', 'Bearer', ?, ?, 0)",
+            (now, now),
+        )
+
+    command.upgrade(config, "0021_payment_triggers")
+
+    rule = "INSERT INTO payment_trigger_rules (rule_id, user_id, account_id, pot_id, amount_type, amount, percentage, match_text, min_payment_amount, status, created_at, updated_at) VALUES (?, 'user', 'acc', 'pot', ?, ?, ?, NULL, ?, ?, ?, ?)"
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute(rule, ("fixed", "fixed", 500, None, None, "active", now, now))
+        db.execute(rule, ("percent", "percentage", None, 100, 1, "deactivated", now, now))
+        db.execute(
+            "INSERT INTO monzo_webhooks (webhook_registration_id, user_id, account_id, monzo_webhook_id, token_hash, created_at) VALUES ('reg', 'user', 'acc', 'webhook', ?, ?)",
+            ("a" * 64, now),
+        )
+        assert db.execute(
+            "SELECT status FROM monzo_webhooks WHERE webhook_registration_id = 'reg'"
+        ).fetchone() == ("active",)
+        db.execute(
+            "UPDATE monzo_webhooks SET status = 'delete_pending' WHERE webhook_registration_id = 'reg'"
+        )
+        execution = "INSERT INTO payment_trigger_executions (execution_id, rule_id, monzo_transaction_id, incoming_amount, deposit_amount, status, created_at) VALUES (?, 'fixed', ?, ?, ?, ?, ?)"
+        db.execute(execution, ("execution", "tx", 1000, 500, "completed", now))
+        db.execute(execution, ("execution_unknown", "tx_unknown", 1000, 500, "unknown", now))
+    invalid = [
+        (rule, ("bad", "fixed", 500, 10, None, "active", now, now)),
+        (rule, ("bad", "fixed", 0, None, None, "active", now, now)),
+        (rule, ("bad", "percentage", None, 101, None, "active", now, now)),
+        (rule, ("bad", "percentage", 5, 10, None, "active", now, now)),
+        (rule, ("bad", "fixed", 500, None, 0, "active", now, now)),
+        (rule, ("bad", "fixed", 500, None, None, "paused", now, now)),
+        # A rule must carry the value its amount type needs.
+        (rule, ("bad", "fixed", None, None, None, "active", now, now)),
+        (rule, ("bad", "percentage", None, None, None, "active", now, now)),
+        (
+            "INSERT INTO monzo_webhooks (webhook_registration_id, user_id, account_id, monzo_webhook_id, token_hash, status, created_at) VALUES ('reg3', 'user', 'acc3', 'webhook3', ?, 'paused', ?)",
+            ("c" * 64, now),
+        ),
+        (rule, ("bad", "other", 500, None, None, "active", now, now)),
+        (execution, ("duplicate", "tx", 1000, 500, "completed", now)),
+        (execution, ("bad", "tx2", 0, 500, "completed", now)),
+        (execution, ("bad", "tx2", 1000, 0, "completed", now)),
+        (execution, ("bad", "tx2", 1000, 500, "pending", now)),
+        (
+            "INSERT INTO monzo_webhooks (webhook_registration_id, user_id, account_id, monzo_webhook_id, token_hash, created_at) VALUES ('reg2', 'user', 'acc', 'webhook2', ?, ?)",
+            ("b" * 64, now),
+        ),
+    ]
+    for statement, values in invalid:
+        with sqlite3.connect(path) as db, pytest.raises(sqlite3.IntegrityError):
+            db.execute(statement, values)
+
+    command.downgrade(config, "0020_transfer_amount")
+    with sqlite3.connect(path) as db:
+        tables = {
+            row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+    assert not {
+        "monzo_webhooks",
+        "payment_trigger_rules",
+        "payment_trigger_executions",
+    } & tables
+    command.upgrade(config, "head")

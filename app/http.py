@@ -16,6 +16,9 @@ from app.request_bounds import RequestBoundsMiddleware
 from app.transport_security import TransportSecurityMiddleware
 
 logger = get_logger(__name__)
+# Monzo delivers webhooks directly; the URL token authenticates them. Only this
+# exact path is exempt from the BFF key.
+MONZO_WEBHOOK_PATH = "/monzo-webhook"
 
 
 def register_exception_handlers(application: FastAPI) -> None:
@@ -54,8 +57,21 @@ def register_http_middleware(application: FastAPI, *, production: bool) -> None:
         request_id = getattr(request.state, "request_id", None) or uuid6().hex
         request.state.request_id = request_id
         started_at = monotonic()
-        api_key_exempt_path = request.url.path.rstrip("/") or "/"
-        if api_key_exempt_path not in {
+        path = request.url.path
+        if path != MONZO_WEBHOOK_PATH and path.rstrip("/") == MONZO_WEBHOOK_PATH:
+            # Webhook URLs carry a secret in the query string. Never let a
+            # trailing-slash redirect echo it back in a Location header.
+            response = JSONResponse(status_code=404, content={"detail": "Not Found"})
+            response.headers["X-Request-ID"] = request_id
+            add_security_headers(response, request)
+            logger.warning(
+                "request_rejected request_id=%s reason=webhook_path_variant method=%s",
+                request_id,
+                request.method,
+            )
+            return response
+        api_key_exempt_path = path.rstrip("/") or "/"
+        if path != MONZO_WEBHOOK_PATH and api_key_exempt_path not in {
             "/health",
             "/monzo-callback",
             "/docs",

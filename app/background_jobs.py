@@ -3,6 +3,7 @@
 from app.runtime import ApplicationResources
 from app.services.disconnection import retry_pending_disconnections
 from app.services.maintenance import prune_history
+from app.services.payment_triggers import recover_unresolved_payment_triggers
 from app.services.scheduler import restore_scheduled_transfers
 
 
@@ -26,5 +27,13 @@ def register_background_jobs(resources: ApplicationResources) -> None:
         minutes=1,
         args=[factory, settings],
         id="retry-disconnections",
+        max_instances=1,
+    )
+    scheduler.add_job(
+        recover_unresolved_payment_triggers,
+        "interval",
+        minutes=1,
+        args=[factory, settings],
+        id="recover-payment-triggers",
         max_instances=1,
     )

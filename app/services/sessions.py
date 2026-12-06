@@ -21,6 +21,7 @@ from app.domain.connection import ConnectionStatus
 from app.domain.errors import (
     AppSessionQuotaError,
     MonzoDisconnectPendingError,
+    OAuthLoginConflictError,
     SessionAuthenticationError,
 )
 from app.domain.monzo import MonzoTokenResponse
@@ -34,6 +35,7 @@ from app.services.token_crypto import (
     encrypt_token,
     hash_refresh_token,
 )
+from app.services.monzo_credentials import monzo_refresh_lock
 from app.services.user_locks import user_execution_lock
 
 APP_REFRESH_TOKEN_TTL = timedelta(days=60)
@@ -49,14 +51,37 @@ def issue_app_session(
     settings: Settings,
 ) -> AppTokenPair:
     """Persist provider credentials and issue an application session atomically."""
-    with user_execution_lock(token_response.user_id), session_factory() as session:
+    with (
+        user_execution_lock(token_response.user_id),
+        monzo_refresh_lock(token_response.user_id),
+    ):
+        return issue_app_session_locked(token_response, session_factory, settings)
+
+
+def issue_app_session_locked(
+    token_response: MonzoTokenResponse,
+    session_factory: SessionFactory,
+    settings: Settings,
+    *,
+    overwrite_credentials: bool = True,
+) -> AppTokenPair:
+    """Persist provider credentials and issue an app session while locks are held."""
+    with session_factory() as session:
         with session.begin():
-            token_pair = _save_monzo_tokens(token_response, session, settings)
-    return token_pair
+            return _save_monzo_tokens(
+                token_response,
+                session,
+                settings,
+                overwrite_credentials=overwrite_credentials,
+            )
 
 
 def _save_monzo_tokens(
-    token_response: MonzoTokenResponse, session: Session, settings: Settings
+    token_response: MonzoTokenResponse,
+    session: Session,
+    settings: Settings,
+    *,
+    overwrite_credentials: bool = True,
 ) -> AppTokenPair:
     if not settings.jwt_secret_key:
         raise ValueError("JWT_SECRET_KEY is not configured")
@@ -73,6 +98,17 @@ def _save_monzo_tokens(
         and credential.connection_status == ConnectionStatus.REVOCATION_PENDING
     ):
         raise MonzoDisconnectPendingError
+    if not overwrite_credentials:
+        if (
+            credential is not None
+            and credential.connection_status == ConnectionStatus.CONNECTED
+        ):
+            # A concurrent refresh superseded the login token on Monzo; keep
+            # the live refreshed credentials and issue the app session.
+            return _create_app_session(credential, session, settings, now)
+        # The login token is inactive on Monzo and no live connected credential
+        # exists (e.g. a concurrent disconnect completed). Never save it.
+        raise OAuthLoginConflictError
     if credential is None:
         credential = MonzoCredential(user_id=token_response.user_id, session_version=1)
         session.add(credential)
